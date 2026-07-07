@@ -3241,6 +3241,11 @@ int ipq52xx_phy_probe(struct phy_device *phydev);
 void ipq52xx_phy_remove(struct phy_device *phydev);
 int ipq52xx_phy_read_status(struct phy_device *phydev);
 
+/* QEP11XXX PHY ID and function declarations */
+#define QEP11XXX_PHY		0x004dd110
+
+int qep11xxx_phy_read_status(struct phy_device *phydev);
+
 static struct phy_driver qcom_phy_driver[] = {
 {
 	PHY_ID_MATCH_EXACT(QCA8111_PHY),
@@ -3303,6 +3308,34 @@ static struct phy_driver qcom_phy_driver[] = {
 	.led_polarity_set = qca81xx_led_polarity_set,
 },
 {
+	/*
+	 * PHY_POLL_CABLE_TEST is set together with the cable test callbacks
+	 * in a follow-up patch.
+	 */
+	PHY_ID_MATCH_EXACT(QEP11XXX_PHY),
+	.name = "Qualcomm QEP11XXX",
+	.config_aneg = qce1204_phy_config_aneg,
+	.read_status = qep11xxx_phy_read_status,
+	.soft_reset = qce1204_phy_soft_reset,
+	.suspend = genphy_c45_pma_suspend,
+	.resume = genphy_c45_pma_resume,
+	.config_intr = qca81xx_phy_config_intr,
+	.handle_interrupt = qca81xx_phy_handle_interrupt,
+	.set_wol = qca81xx_phy_set_wol,
+	.get_wol = qca81xx_phy_get_wol,
+	.get_tunable = qca81xx_phy_get_tunable,
+	.set_tunable = qca81xx_phy_set_tunable,
+	.get_sset_count = qca81xx_phy_gmii_get_sset_count,
+	.get_strings = qca81xx_phy_gmii_get_strings,
+	.get_stats = qca81xx_phy_gmii_get_stats,
+	.led_brightness_set = qca81xx_led_brightness_set,
+	.led_blink_set = qca81xx_led_blink_set,
+	.led_hw_is_supported = qca81xx_led_hw_is_supported,
+	.led_hw_control_set = qca81xx_led_hw_control_set,
+	.led_hw_control_get = qca81xx_led_hw_control_get,
+	.led_polarity_set = qca81xx_led_polarity_set,
+},
+{
 	PHY_ID_MATCH_EXACT(IPQ52XX_PHY),
 	.name = "Qualcomm IPQ52XX internal PHY",
 	.flags = PHY_IS_INTERNAL | PHY_POLL_CABLE_TEST,
@@ -3336,6 +3369,7 @@ module_phy_driver(qcom_phy_driver);
 static struct mdio_device_id __maybe_unused qcom_phy_tbl[] = {
 	{ PHY_ID_MATCH_EXACT(QCA8111_PHY) },
 	{ PHY_ID_MATCH_EXACT(QCE1204_PHY) },
+	{ PHY_ID_MATCH_EXACT(QEP11XXX_PHY) },
 	{ PHY_ID_MATCH_EXACT(IPQ52XX_PHY) },
 	{ }
 };
