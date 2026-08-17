@@ -213,5 +213,27 @@ void ipq52xx_phy_remove(struct phy_device *phydev);
 int ipq52xx_phy_config_init(struct phy_device *phydev);
 int ipq52xx_phy_read_status(struct phy_device *phydev);
 
+#define QEP11XXX_MODE_CTRL_MASK (GENMASK(12, 7) | GENMASK(5, 4))
+#define QEP11XXX_SGMII_MODE		0x400
+#define QEP11XXX_SGMII_PLUS_MODE	0x800
+#define QEP11XXX_SGMII_PHY_MODE	0x10
+#define QEP11XXX_PCS_MMD1_GMII_DATAPASS_SEL	0x180
+#define QEP11XXX_DATAPASS_MASK		BIT(0)
+#define QEP11XXX_DATAPASS_SGMII	0x0
+#define QEP11XXX_PCS_MMD1_CHANNEL0_CFG		0x120
+#define QEP11XXX_FORCE_SPEED_MASK	0xe
+#define QEP11XXX_AUTONEG_ENABLE	0x0
+#define QEP11XXX_ADAPTER_EN_MASK	BIT(11)
+#define QEP11XXX_ADAPTER_EN		0x800
+#define QEP11XXX_ADAPTER_DIS		0
+#define QEP11XXX_PCS_MMD1_IPG_CFG		0x18c
+#define QEP11XXX_IPG_TUNE_EN_MASK		BIT(4)
+#define QEP11XXX_IPG_TUNE_EN		0x10
+#define QEP11XXX_IPG_TUNE_DIS		0
+#define QEP11XXX_SGMII_MSLDO_0	0xc9
+#define QEP11XXX_SGMII_PLUS_MSLDO_0	0xcb
+#define QEP11XXX_MSLDO_1	0x7f2b
+
 int qep11xxx_phy_read_status(struct phy_device *phydev);
+int qep11xxx_phy_config_init(struct phy_device *phydev);
 #endif /* _QCE1204_H_ */
