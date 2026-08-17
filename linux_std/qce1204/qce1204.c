@@ -3608,6 +3608,13 @@ static int qep11xxx_pcs_sgmii_mode_set(struct phy_device *phydev)
 		QCE1204_PCS_MMD1_MS_LDO1, QEP11XXX_MSLDO_1);
 	if (ret < 0)
 		return ret;
+	/* disable PHY and PCS GMII clock */
+	ret = qca81xx_pcs_clk_en_set(phydev, false);
+	if (ret < 0)
+		return ret;
+	ret = qca81xx_phy_clk_en_set(phydev, false);
+	if (ret < 0)
+		return ret;
 	/* configure SGMII mode or SGMII plus mode */
 	mode_ctrl |= QEP11XXX_SGMII_PHY_MODE;
 	ret = qca81xx_pcs_modify_mmd(phydev, MDIO_MMD_PMAPMD,
@@ -3675,6 +3682,69 @@ static int qep11xxx_phy_interface_fix_up(struct phy_device *phydev)
 }
 
 /**
+ * qep11xxx_phy_speed_clk_set - Program the E2S clock dividers for the link rate
+ * @phydev: PHY device
+ *
+ * Divides the serdes-sourced E2S TX/RX clock down to the GMII rate selected by
+ * the latest link change. The divider values differ from the QCA81XX ones
+ * because QEP11XXX tops out at 2.5G and takes a 125MHz source below that, so
+ * this sequence is local to the QEP11XXX path.
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+static int qep11xxx_phy_speed_clk_set(struct phy_device *phydev)
+{
+	int ret, div0 = 0, div1 = 0;
+
+	switch (phydev->speed) {
+	case SPEED_10:
+		/* 125 divided by 5 * 10 */
+		div0 = 9;
+		div1 = 9;
+		break;
+	case SPEED_100:
+		/* 125 divided by 1 * 5 */
+		div0 = 1;
+		div1 = 4;
+		break;
+	case SPEED_1000:
+	case SPEED_2500:
+		/* 1000M: 125 divided by 1 * 1 */
+		/* 2500M: 312.5 divided by 1 * 1 */
+		div0 = 1;
+		div1 = 0;
+		break;
+	default:
+		break;
+	}
+
+	ret = qca81xx_soc_modify(phydev, GCC_E2S_TX_CFG_RCGR,
+		SRC_DIV_MASK, div0);
+	if (ret < 0)
+		return ret;
+	ret = qca81xx_soc_modify(phydev, GCC_E2S_TX_DIV_CDIVR,
+		CLK_DIV_MASK, div1);
+	if (ret < 0)
+		return ret;
+	ret = qca81xx_soc_modify(phydev, GCC_E2S_TX_CMD_RCGR,
+		CLK_CMD_UPDATE, CLK_CMD_UPDATE);
+	if (ret < 0)
+		return ret;
+
+	ret = qca81xx_soc_modify(phydev, GCC_E2S_RX_CFG_RCGR,
+		SRC_DIV_MASK, div0);
+	if (ret < 0)
+		return ret;
+	ret = qca81xx_soc_modify(phydev, GCC_E2S_RX_DIV_CDIVR,
+		CLK_DIV_MASK, div1);
+	if (ret < 0)
+		return ret;
+
+	return qca81xx_soc_modify(phydev, GCC_E2S_RX_CMD_RCGR,
+		CLK_CMD_UPDATE, CLK_CMD_UPDATE);
+}
+
+/**
  * qep11xxx_pcs_adapter_reset - Pulse the SGMII rate adapter
  * @phydev: PHY device
  *
@@ -3722,21 +3792,41 @@ static int qep11xxx_pcs_ipg_tune_reset(struct phy_device *phydev)
  * qep11xxx_phy_speed_fix_up - Re-align the datapath after a link change
  * @phydev: PHY device
  *
- * Resets the SGMII rate adapter, the IPG tuning logic and the PHY FIFO so
- * that all three pick up the rate selected by the latest link change. No
- * clock gating is done here: unlike the QCE1204 and IPQ52xx paths, QEP11XXX
- * is an external PHY with no SoC clocks or resets described in DT, and it
- * has no .probe to acquire them.
+ * Re-programs the E2S clock dividers for the new rate, gates the GMII clocks
+ * on link state, then resets the GMII clock domains, the SGMII rate adapter,
+ * the IPG tuning logic and the PHY FIFO so that all of them pick up the rate
+ * selected by the latest link change.
  *
  * Return: 0 on success, negative error code on failure
  */
 static int qep11xxx_phy_speed_fix_up(struct phy_device *phydev)
 {
+	bool clk_en = false;
 	int ret;
 
 	if (!qep11xxx_interface_supported(phydev->interface))
 		return 0;
 
+	if (phydev->link) {
+		ret = qep11xxx_phy_speed_clk_set(phydev);
+		if (ret < 0)
+			return ret;
+		clk_en = true;
+	}
+	/* GMII interface clock enable/disable */
+	ret = qca81xx_pcs_clk_en_set(phydev, clk_en);
+	if (ret < 0)
+		return ret;
+	ret = qca81xx_phy_clk_en_set(phydev, clk_en);
+	if (ret < 0)
+		return ret;
+	/* GMII interface clock reset and release */
+	ret = qca81xx_pcs_clk_reset(phydev);
+	if (ret < 0)
+		return ret;
+	ret = qca81xx_phy_clk_reset(phydev);
+	if (ret < 0)
+		return ret;
 	/* sgmii adapter reset */
 	ret = qep11xxx_pcs_adapter_reset(phydev);
 	if (ret < 0)
@@ -3785,6 +3875,55 @@ int qep11xxx_phy_read_status(struct phy_device *phydev)
 }
 
 /**
+ * qep11xxx_phy_probe - Bring up the SoC clocks behind the QEP11XXX PHY
+ * @phydev: PHY device
+ *
+ * Points the E2S TX/RX root clock generators at the serdes recovered clocks
+ * and enables and resets the PCS system clock, so that the PCS is reachable
+ * before qep11xxx_phy_config_init() starts programming it.
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+int qep11xxx_phy_probe(struct phy_device *phydev)
+{
+	int ret;
+
+	/* select ephy rx, uphy tx clock source as srds_txclk_to_gcc */
+	ret = qca81xx_soc_modify(phydev, GCC_E2S_RX_CFG_RCGR,
+		GCC_E2S_SRC_MASK, GCC_E2S_SRC3_SRDS_TXCLK << 8);
+	if (ret < 0)
+		return ret;
+	/* select ephy tx, uphy rx clock source as srds_rxclk_to_gcc */
+	ret = qca81xx_soc_modify(phydev, GCC_E2S_TX_CFG_RCGR,
+		GCC_E2S_SRC_MASK, GCC_E2S_SRC4_SRDS_RXCLK << 8);
+	if (ret < 0)
+		return ret;
+	/* enable and reset pcs */
+	ret = qca81xx_pcs_sysclk_en_set(phydev, true);
+	if (ret < 0)
+		return ret;
+
+	return qca81xx_pcs_sysclk_reset(phydev);
+}
+
+/**
+ * qep11xxx_phy_tlmm_init - Apply the QEP11XXX TLMM pin configuration
+ * @phydev: PHY device
+ *
+ * QEP11XXX does require TLMM pin programming at power on, but the register
+ * sequence is not available yet, so this is a placeholder that leaves the pins
+ * at their reset values.
+ *
+ * TBD: program the TLMM pins once the sequence is defined.
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+static int qep11xxx_phy_tlmm_init(struct phy_device *phydev)
+{
+	return 0;
+}
+
+/**
  * qep11xxx_phy_eee_init - Initialize EEE configuration for QEP11XXX PHY
  * @phydev: PHY device
  *
@@ -3810,6 +3949,16 @@ int qep11xxx_phy_config_init(struct phy_device *phydev)
 {
 	int ret = 0;
 
+	/* enable efuse loading into analog circuit */
+	ret = qca81xx_soc_modify(phydev, QCE1204_EPHY_CFG,
+		QCE1204_EPHY_LDO_CTRL, 0);
+	if (ret < 0)
+		return ret;
+	mdelay(10);
+	/* TLMM configuration */
+	ret = qep11xxx_phy_tlmm_init(phydev);
+	if (ret < 0)
+		return ret;
 	ret = qep11xxx_phy_eee_init(phydev);
 	if (ret < 0)
 		return ret;
