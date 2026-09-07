@@ -35,6 +35,7 @@ struct qca_common_private {
 #define QCA81xx_PHY	0x004DD1C0
 #define QCE1204_PHY	0x004DD190
 #define IPQ52XX_PHY	0x004DD120
+#define QEP11XXX_PHY	0x004DD110
 
 
 /* ===================== Chip Info Lookup ===================== */
@@ -89,6 +90,12 @@ static bool qca_macsec_get_chip_info(u32 phy_id,
 		info->capabilities = 0;
 		info->init = qce1204_macsec_config_init;
 		info->name = "IPQ52xx";
+		return true;
+
+	case QEP11XXX_PHY:
+		info->capabilities = 0;
+		info->init = qce1204_macsec_config_init;
+		info->name = "QEP11XXX";
 		return true;
 
 	default:
