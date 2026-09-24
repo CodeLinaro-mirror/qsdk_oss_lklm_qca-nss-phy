@@ -234,6 +234,16 @@ int ipq52xx_phy_read_status(struct phy_device *phydev);
 #define QEP11XXX_SGMII_PLUS_MSLDO_0	0xcb
 #define QEP11XXX_MSLDO_1	0x7f2b
 
+#define QEP11XXX_MMD7_RGMII_OUT_CTRL		0x901c
+#define QEP11XXX_RGMII_OUT_EN			0x24
+#define QEP11XXX_DEBUG_RGMII_MODE_CTRL		0x12
+#define QEP11XXX_RGMII_MODE_EN			BIT(3)
+#define QEP11XXX_DEBUG_RGMII_RX_CTRL		0xd
+#define QEP11XXX_RGMII_RX_CLK_DLY_EN_MASK	GENMASK(6, 5)
+#define QEP11XXX_RGMII_RX_CLK_DLY_EN		0x40
+#define QEP11XXX_DEBUG_RGMII_TX_CTRL		0
+#define QEP11XXX_RGMII_TX_CLK_DLY_EN		BIT(0)
+
 int qep11xxx_phy_read_status(struct phy_device *phydev);
 int qep11xxx_phy_config_init(struct phy_device *phydev);
 int qep11xxx_phy_probe(struct phy_device *phydev);
