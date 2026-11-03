@@ -18,6 +18,7 @@
 #include <linux/delay.h>
 #include <linux/if_vlan.h>
 #include <linux/net_tstamp.h>
+#include <linux/of.h>
 #include <linux/phy.h>
 #include <linux/ptp_classify.h>
 #include <linux/ptp_clock_kernel.h>
@@ -1953,9 +1954,15 @@ static int qca808x_ptp_callback_init(struct device *dev, void *p)
 	struct phy_device *phydev = to_phy_device(dev);
 	int rv = 0;
 
-	/* phydev is null or phydev has been initialzed wiht ptp */
+	/* phydev is null or phydev has been initialized with ptp */
 	if (!phydev || phydev->mii_ts)
 		return rv;
+
+	/* PHY PTP disabled in DT: leave mii_ts unset */
+	if (of_property_present(phydev->mdio.dev.of_node, "qcom,ptp-disable")) {
+		phydev_info(phydev, "PHY PTP disabled by DT\n");
+		return 0;
+	}
 
 	rv = qca808x_ptp_probe(phydev);
 	if (rv)
