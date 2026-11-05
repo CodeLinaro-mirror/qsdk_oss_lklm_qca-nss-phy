@@ -986,8 +986,8 @@ static int qca81xx_ptp_ppsout_pin_config(struct phy_device *phydev, bool en)
 						  BIT(2));
 
 		return qce1204_soc_modify(phydev, QCE1204_TO_TLMM_CFG_REG(pin_id),
-					  QCE1204_TLMM_FUNC_MASK | QCE1204_TLMM_GPIO_OE,
-					  0);
+					  QCE1204_TLMM_FUNC_MASK | QCE1204_TLMM_GPIO_OE |
+					  QCE1204_TLMM_LED_MODE, 0);
 	} else if (phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
 				  QCA8111_PHY_ID, 0x00ffffff)) {
 		/* QCA8111: TLMM GPIO10 = PPS_OUT (alt function = BIT(2)) */
@@ -1050,8 +1050,8 @@ static int qca81xx_ptp_ppsin_pin_config(struct phy_device *phydev, bool en)
 						 BIT(2));
 		else
 			ret = qce1204_soc_modify(phydev, QCE1204_TO_TLMM_CFG_REG(pin_id),
-						 QCE1204_TLMM_FUNC_MASK | QCE1204_TLMM_GPIO_OE,
-						 0);
+						 QCE1204_TLMM_FUNC_MASK | QCE1204_TLMM_GPIO_OE |
+						 QCE1204_TLMM_LED_MODE, 0);
 		if (ret) {
 			/* Roll back the refcount adjustment above so a retry sees the
 			 * pin's true un-configured/still-configured state instead of
@@ -1109,18 +1109,19 @@ static int qca81xx_ptp_pps_pin_init(struct phy_device *phydev)
 {
 	if (phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
 			   QCE1204_PHY_ID, 0x00ffffff)) {
-		/*
-		 * GPIO7 (PPS_IN), GPIO8 (P0_PPS_OUT) and GPIO9 (P1_PPS_OUT) are
-		 * muxed to LED functions by qce1204_phy_tlmm_init(), keep them.
-		 */
-		if ((phydev->mdio.addr & 0x3) < 2)
-			return 0;
+		int ret;
 
 		/*
-		 * Port 2/3: GPIO7 (PPS_IN) is also muxed to LED function by
-		 * qce1204_phy_tlmm_init() for all ports, so keep it.
-		 * Only initialize GPIO10/11 (PPS_OUT) as GPIO here.
+		 * GPIO7 (PPS_IN) is shared by all ports, GPIO8-11 are P0-P3_PPS_OUT.
+		 * Override the LED mux from qce1204_phy_tlmm_init(), PTP_CLK_REQ_*
+		 * enables the PPS function on request.
 		 */
+		ret = qce1204_soc_modify(phydev, QCE1204_TO_TLMM_CFG_REG(QCE1204_GPIO_PPS_IN),
+					 QCE1204_TLMM_FUNC_MASK | QCE1204_TLMM_GPIO_OE |
+					 QCE1204_TLMM_LED_MODE, 0);
+		if (ret)
+			return ret;
+
 		return qca81xx_ptp_ppsout_pin_config(phydev, false);
 	} else if (phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
 				  QCA8111_PHY_ID, 0x00ffffff)) {
