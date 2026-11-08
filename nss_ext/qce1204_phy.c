@@ -185,6 +185,11 @@ qce1204_phy_led_ctrl_source_set(struct nss_phy_device *nss_phydev,
 	return 0;
 }
 
+/*
+ * Shared by QCE1204, IPQ52XX and QEP11XXX.  The QCE1204 specific CDT and
+ * clock PPM ops are also installed for QEP11XXX because its registers match;
+ * revisit after the QEP11XXX SoC bring-up.
+ */
 int qce1204_phy_ops_init(struct nss_phy_ops *ops)
 {
 	ops->hibernation_set = nss_phy_common_hibernation_set;

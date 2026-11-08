@@ -35,6 +35,7 @@ extern "C" {
 #define QCA803X_MASK		0xfffffff0
 #define QCE1204_PHY		0x004dd190
 #define IPQ52XX_PHY		0x004dd120
+#define QEP11XXX_PHY		0x004dd110
 
 #define NSS_BIT(_n)		(1UL << (_n))
 #define NSS_PHY_FALSE		0

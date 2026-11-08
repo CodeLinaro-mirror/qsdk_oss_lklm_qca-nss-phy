@@ -4,8 +4,11 @@
 ccflags-y += -Werror -Wall
 TARGET := qca-nss-phy
 obj-m += $(TARGET).o
+# QEP11XXX is not listed yet, its PTP support comes with the PHC changes
 PTP_REQUIRE_CONFIG := CONFIG_NSSPHY_QCA808X CONFIG_NSSPHY_QCA81XX CONFIG_NSSPHY_QCE1204
 PTP_REQUIRE_CONFIG += CONFIG_NSSPHY_IPQ52XX
+QCE1204_PHY_ARCH_SHARE := CONFIG_NSSPHY_QCE1204 CONFIG_NSSPHY_IPQ52XX
+QCE1204_PHY_ARCH_SHARE += CONFIG_NSSPHY_QEP11XXX
 
 $(TARGET)-objs +=	\
 	nss_phy_common.o	\
@@ -40,6 +43,9 @@ endif
 
 ifneq (, $(filter CONFIG_NSSPHY_QCE1204, $(supported_phys)))
     ccflags-y += -DCONFIG_NSSPHY_QCE1204
+endif
+
+ifneq (, $(filter $(QCE1204_PHY_ARCH_SHARE), $(supported_phys)))
     $(TARGET)-objs += qce1204_phy.o
 endif
 
@@ -52,7 +58,8 @@ endif
 
 ifneq (, $(filter CONFIG_NSSPHY_IPQ52XX, $(supported_phys)))
     ccflags-y += -DCONFIG_NSSPHY_IPQ52XX
-    ifeq (, $(filter CONFIG_NSSPHY_QCE1204, $(supported_phys)))
-        $(TARGET)-objs += qce1204_phy.o
-    endif
+endif
+
+ifneq (, $(filter CONFIG_NSSPHY_QEP11XXX, $(supported_phys)))
+    ccflags-y += -DCONFIG_NSSPHY_QEP11XXX
 endif

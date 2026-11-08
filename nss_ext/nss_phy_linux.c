@@ -22,7 +22,8 @@
 #if defined(CONFIG_NSSPHY_QCA833X)
 #include "qca833x_phy.h"
 #endif
-#if defined(CONFIG_NSSPHY_QCE1204) || defined(CONFIG_NSSPHY_IPQ52XX)
+#if defined(CONFIG_NSSPHY_QCE1204) || defined(CONFIG_NSSPHY_IPQ52XX) ||\
+	defined(CONFIG_NSSPHY_QEP11XXX)
 #include "qce1204_phy.h"
 #endif
 #include "nss_phy_c45_common.h"
@@ -528,9 +529,15 @@ static int nss_phy_probe(struct phy_device *phydev)
 #if defined(CONFIG_NSSPHY_QCA81XX)
 		ops_init = qca81xx_phy_ops_init;
 #endif
+	/*
+	 * QCE1204, IPQ52XX and QEP11XXX alias QCA8084_PHY under QCA808X_MASK,
+	 * so their exact-match branch must stay ahead of the QCA808X one.
+	 */
 	} else if (nss_phydev_id_compare(phydev, QCE1204_PHY, QCA_PHY_EXACT_MASK) ||
-		nss_phydev_id_compare(phydev, IPQ52XX_PHY, QCA_PHY_EXACT_MASK)) {
-#if (defined(CONFIG_NSSPHY_QCE1204) || defined(CONFIG_NSSPHY_IPQ52XX))
+		nss_phydev_id_compare(phydev, IPQ52XX_PHY, QCA_PHY_EXACT_MASK) ||
+		nss_phydev_id_compare(phydev, QEP11XXX_PHY, QCA_PHY_EXACT_MASK)) {
+#if (defined(CONFIG_NSSPHY_QCE1204) || defined(CONFIG_NSSPHY_IPQ52XX) ||\
+	defined(CONFIG_NSSPHY_QEP11XXX))
 		ops_init = qce1204_phy_ops_init;
 #endif
 	} else if (nss_phydev_id_compare(phydev, QCA8084_PHY, QCA808X_MASK)) {

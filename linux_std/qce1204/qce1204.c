@@ -3525,3 +3525,72 @@ int ipq52xx_phy_config_init(struct phy_device *phydev)
 
 	return 0;
 }
+
+/**
+ * qep11xxx_phy_interface_fix_up - Track the interface mode on the link rate
+ * @phydev: PHY device
+ *
+ * Selects SGMII+ (2500BASEX) at 2.5G and SGMII otherwise, leaving any other
+ * configured interface untouched. QEP11XXX drives its own PCS inside the PHY
+ * package, reached through the PCS MDIO address rather than the PHY one, so
+ * the matching PCS mode set is local to this driver and is not implemented
+ * yet.
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+static int qep11xxx_phy_interface_fix_up(struct phy_device *phydev)
+{
+	phy_interface_t interface_old;
+
+	switch (phydev->interface) {
+	case PHY_INTERFACE_MODE_SGMII:
+	case PHY_INTERFACE_MODE_2500BASEX:
+		break;
+	default:
+		return 0;
+	}
+
+	interface_old = phydev->interface;
+	if (phydev->link && phydev->speed == SPEED_2500)
+		phydev->interface = PHY_INTERFACE_MODE_2500BASEX;
+	else
+		phydev->interface = PHY_INTERFACE_MODE_SGMII;
+
+	if (phydev->interface == interface_old)
+		return 0;
+
+	/* TODO: set the PCS to the matching SGMII or SGMII+ mode */
+	dev_warn_ratelimited(&phydev->mdio.dev,
+		"PCS mode set is not implemented, %s link may not pass traffic\n",
+		phy_modes(phydev->interface));
+
+	return 0;
+}
+
+/**
+ * qep11xxx_phy_read_status - Read the QEP11XXX link status
+ * @phydev: PHY device
+ *
+ * Reads the link state through the shared QCE1204 helper and re-evaluates the
+ * interface mode whenever the link comes up or goes down.
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+int qep11xxx_phy_read_status(struct phy_device *phydev)
+{
+	int ret = 0, old_link = 0;
+
+	old_link = phydev->link;
+
+	ret = qce_phy_read_status(phydev);
+	if (ret < 0)
+		return ret;
+	if (phydev->link != old_link) {
+		ret = qep11xxx_phy_interface_fix_up(phydev);
+		if (ret < 0)
+			return ret;
+		/* TODO: re-run the PCS and PHY speed fix up */
+	}
+
+	return 0;
+}
