@@ -57,6 +57,14 @@
 
 #define QCA808X_PIN_WORK_TIMEOUT		(HZ / 4)
 
+/* PPS_OUT is muxed to its PPS function QCA808X_PPSOUT_MUX_DELAY_MS after the
+ * INT_PPS_OUT positive edge, i.e. after the high phase of the hardware PPS and
+ * well before its next edge.
+ */
+#define QCA808X_PPSOUT_POLL_US			10000
+#define QCA808X_PPSOUT_EDGE_TIMEOUT_MS		1100
+#define QCA808X_PPSOUT_MUX_DELAY_MS		600
+
 /* AFE ADC has the different clock frequency supplied on the different
  * link speed.
  *
@@ -927,26 +935,15 @@ static int qca808x_ppsin_gettime(struct phy_device *phydev,
 	return 0;
 }
 
-static void qca808x_ptp_extts_work(struct work_struct *pin_work)
+/* Report the latched PPS_IN timestamp, called with tsreg_lock held once
+ * INT_PPS_IN has been read set.
+ */
+static void qca808x_ptp_extts_report(struct qca808x_ptp_info *clock)
 {
-	struct qca808x_ptp_info *clock = container_of(pin_work,
-					 struct qca808x_ptp_info, pin_work.work);
-	struct phy_device *phydev = clock->phydev;
 	struct ptp_clock_event event;
 	struct timespec64 ts;
-	u16 reg;
 
-	mutex_lock(&clock->tsreg_lock);
-	if (!clock->pin_active) {
-		mutex_unlock(&clock->tsreg_lock);
-		return;
-	}
-
-	reg = phy_read_mmd(phydev, MDIO_MMD_PCS, QCA808X_PTP_INTR_STATUS);
-	if ((reg & QCA808X_INTR_PPS_IN) == 0)
-		goto extts_work_out;
-
-	qca808x_ppsin_gettime(phydev, &ts);
+	qca808x_ppsin_gettime(clock->phydev, &ts);
 	if (clock->pps_enabled) {
 		event.type = PTP_CLOCK_PPSUSR;
 		event.pps_times.ts_real = ts;
@@ -957,8 +954,25 @@ static void qca808x_ptp_extts_work(struct work_struct *pin_work)
 
 	event.index = 0;
 	ptp_clock_event(clock->ptp_clock, &event);
+}
 
-extts_work_out:
+static void qca808x_ptp_extts_work(struct work_struct *pin_work)
+{
+	struct qca808x_ptp_info *clock = container_of(pin_work,
+					 struct qca808x_ptp_info, pin_work.work);
+	struct phy_device *phydev = clock->phydev;
+	u16 reg;
+
+	mutex_lock(&clock->tsreg_lock);
+	if (!clock->pin_active) {
+		mutex_unlock(&clock->tsreg_lock);
+		return;
+	}
+
+	reg = phy_read_mmd(phydev, MDIO_MMD_PCS, QCA808X_PTP_INTR_STATUS);
+	if (reg & QCA808X_INTR_PPS_IN)
+		qca808x_ptp_extts_report(clock);
+
 	schedule_delayed_work(&clock->pin_work, QCA808X_PIN_WORK_TIMEOUT);
 	mutex_unlock(&clock->tsreg_lock);
 }
@@ -1237,6 +1251,22 @@ static int qca808x_ptp_ppsin_request(struct qca808x_ptp_info *clock,
 	if (err)
 		return err;
 
+	/* An edge latched after the last poll of a previous session stays
+	 * pending while the RTC is gated, and would be reported as the first
+	 * event of this one. Its timestamp is off by the gated interval, which
+	 * a PPS sink (e.g. ts2phc) turns into a bogus frequency estimate.
+	 * Consume it the way qca808x_ptp_extts_work() does and drop it.
+	 */
+	if (on) {
+		struct timespec64 ts;
+		int reg;
+
+		reg = phy_read_mmd(clock->phydev, MDIO_MMD_PCS,
+				   QCA808X_PTP_INTR_STATUS);
+		if (reg > 0 && (reg & QCA808X_INTR_PPS_IN))
+			qca808x_ppsin_gettime(clock->phydev, &ts);
+	}
+
 	clock->pin_active = on;
 	clock->pps_enabled = on && pps;
 
@@ -1244,6 +1274,65 @@ static int qca808x_ptp_ppsin_request(struct qca808x_ptp_info *clock,
 		mod_delayed_work(system_wq, &clock->pin_work, 0);
 	else
 		cancel_delayed_work(&clock->pin_work);
+
+	return 0;
+}
+
+/* The hardware PPS runs freely from the RTC, PTP_CLK_REQ_PEROUT only muxes the
+ * PPS_OUT pin from GPIO to its PPS function (see qca81xx_ptp_ppsout_pin_config()).
+ * Muxing it while the PPS is high emits a spurious rising edge at a random point
+ * of the second, which a PPS sink (e.g. ts2phc) takes as a real edge and derives
+ * a bogus frequency from.
+ *
+ * INT_PPS_OUT latches the positive edge of the hardware PPS, also while the pin
+ * is still a GPIO. Wait for a fresh edge, then for the high phase to pass, so
+ * the pin is muxed while the PPS is low.
+ *
+ * Only QCA8111 and QCE1204 mux the pin here. On IPQ52XX the PPS is always on
+ * the pin, so there is no glitch to avoid, and waiting would only hold off a
+ * PPS user (e.g. ts2phc) while sinks it enabled already latch real edges,
+ * which it then reads late and pairs with the wrong second.
+ *
+ * Called with tsreg_lock held, the wait is bounded to about 1.7 seconds. The
+ * status register is read-to-clear, so a PPS_IN edge read here is reported.
+ */
+static int qca808x_ptp_wait_pps_edge(struct qca808x_ptp_info *clock)
+{
+	struct phy_device *phydev = clock->phydev;
+	unsigned long timeout;
+	bool stale = true;
+	int reg;
+
+	if (!phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
+			    QCA8111_PHY_ID, 0x00ffffff) &&
+	    !phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
+			    QCE1204_PHY_ID, 0x00ffffff))
+		return 0;
+
+	timeout = jiffies + msecs_to_jiffies(QCA808X_PPSOUT_EDGE_TIMEOUT_MS);
+	for (;;) {
+		reg = phy_read_mmd(phydev, MDIO_MMD_PCS, QCA808X_PTP_INTR_STATUS);
+		if (reg < 0)
+			return reg;
+
+		if ((reg & QCA808X_INTR_PPS_IN) && clock->pin_active)
+			qca808x_ptp_extts_report(clock);
+
+		/* The first read only clears an edge latched at any time before */
+		if (!stale && (reg & QCA808X_INTR_PPS_OUT))
+			break;
+		stale = false;
+
+		if (time_after(jiffies, timeout)) {
+			phydev_warn(phydev, "PPS_OUT edge not seen\n");
+			return -ETIMEDOUT;
+		}
+
+		usleep_range(QCA808X_PPSOUT_POLL_US,
+			     QCA808X_PPSOUT_POLL_US + USEC_PER_MSEC);
+	}
+
+	msleep(QCA808X_PPSOUT_MUX_DELAY_MS);
 
 	return 0;
 }
@@ -1275,7 +1364,9 @@ static int qca808x_ptp_enable(struct ptp_clock_info *ptp,
 		err = qca808x_ptp_ppsin_request(clock, !!on, false);
 		break;
 	case PTP_CLK_REQ_PEROUT:
-		err = qca81xx_ptp_ppsout_pin_config(clock->phydev, !!on);
+		err = on ? qca808x_ptp_wait_pps_edge(clock) : 0;
+		if (!err)
+			err = qca81xx_ptp_ppsout_pin_config(clock->phydev, !!on);
 		if (!err)
 			clock->perout_active = !!on;
 		break;
