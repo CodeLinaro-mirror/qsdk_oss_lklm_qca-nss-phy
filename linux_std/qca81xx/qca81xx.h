@@ -9,6 +9,14 @@
 #include <linux/phy.h>
 #include <linux/build_bug.h>
 
+/*PCS MMD1 registers*/
+#define QCA81XX_PCS_MMD1_MODE_CTRL		0x11b
+#define QCA81XX_PCS_MMD1_CALIBRATION4		0x78
+#define QCA81XX_PCS_MMD1_CALIBRATION_DONE	0x80
+#define QCA81XX_PCS_MMD1_PLL_POWER_ON_AND_RESET	0x1e0
+#define QCA81XX_PCS_MMD1_ANA_SOFT_RESET_MASK	0x40
+#define QCA81XX_PCS_MMD1_ANA_SOFT_RESET		0
+#define QCA81XX_PCS_MMD1_ANA_SOFT_RELEASE	0x40
 #define QCA8111_PHY		0x004dd1c0
 #if IS_ENABLED(CONFIG_HWMON)
 #define QCA81XX_SENSORS_NUM		3
@@ -144,4 +152,9 @@ void qca81xx_thermal_check(struct phy_device *phydev);
 int qca81xx_phy_master_slave_set(struct phy_device *phydev);
 int qca81xx_phy_master_slave_get(struct phy_device *phydev);
 
+int qca81xx_pcs_read_mmd(struct phy_device *phydev, int devad, u32 regnum);
+int qca81xx_pcs_write_mmd(struct phy_device *phydev, int devad, u32 regnum,
+	u16 val);
+int qca81xx_pcs_modify_mmd(struct phy_device *phydev, int devad, u32 regnum,
+	u16 mask, u16 set);
 #endif /* _QCA81XX_H_ */

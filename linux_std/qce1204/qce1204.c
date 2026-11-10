@@ -3527,14 +3527,131 @@ int ipq52xx_phy_config_init(struct phy_device *phydev)
 }
 
 /**
+ * qep11xxx_interface_supported - Test whether the PCS can serve an interface
+ * @interface: PHY interface mode
+ *
+ * The QEP11XXX PCS only implements SGMII (1G and below) and SGMII+
+ * (2500BASEX). Any other "phy-mode" leaves the PCS untouched, so this
+ * predicate gates every PCS access on the config_init() and read_status()
+ * paths alike.
+ *
+ * Return: true if the PCS supports @interface
+ */
+static bool qep11xxx_interface_supported(phy_interface_t interface)
+{
+	return interface == PHY_INTERFACE_MODE_SGMII ||
+		interface == PHY_INTERFACE_MODE_2500BASEX;
+}
+
+/**
+ * qep11xxx_pcs_ana_assert - Assert/deassert the PCS analog soft reset
+ * @phydev: PHY device
+ * @assert: true to assert the reset, false to release it
+ *
+ * Mirrors qce1204_pcs_ana_assert(), but reaches the PCS through the
+ * qca81xx accessors. QEP11XXX has no .probe and therefore no
+ * phy_package_shared, so the qce1204_pcs_*_mmd() helpers cannot be reused
+ * here: they derive the PCS address from phydev->shared and would return
+ * -EINVAL on this PHY.
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+static int qep11xxx_pcs_ana_assert(struct phy_device *phydev, bool assert)
+{
+	return qca81xx_pcs_modify_mmd(phydev, MDIO_MMD_PMAPMD,
+		QCA81XX_PCS_MMD1_PLL_POWER_ON_AND_RESET,
+		QCA81XX_PCS_MMD1_ANA_SOFT_RESET_MASK,
+		assert ? QCA81XX_PCS_MMD1_ANA_SOFT_RESET :
+		QCA81XX_PCS_MMD1_ANA_SOFT_RELEASE);
+}
+
+/**
+ * qep11xxx_pcs_sgmii_mode_set - Put the PCS into SGMII or SGMII+ mode
+ * @phydev: PHY device
+ *
+ * Applies the uniphy LDO trim for the target rate, selects SGMII or SGMII+
+ * in PHY mode, routes the GMII datapath, enables rate auto-negotiation and
+ * then pulses the analog soft reset and waits for the uniphy calibration to
+ * complete. Must only be called for an interface accepted by
+ * qep11xxx_interface_supported().
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+static int qep11xxx_pcs_sgmii_mode_set(struct phy_device *phydev)
+{
+	int ret, phy_data;
+	u16 mode_ctrl, msldo_0;
+
+	switch (phydev->interface) {
+	case PHY_INTERFACE_MODE_SGMII:
+		msldo_0 = QEP11XXX_SGMII_MSLDO_0;
+		mode_ctrl = QEP11XXX_SGMII_MODE;
+		break;
+	case PHY_INTERFACE_MODE_2500BASEX:
+		msldo_0 = QEP11XXX_SGMII_PLUS_MSLDO_0;
+		mode_ctrl = QEP11XXX_SGMII_PLUS_MODE;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	/*
+	 * Uniphy MSLDO settings. The LDO register offsets are shared with
+	 * QCE1204, but the access must go through the qca81xx PCS accessors,
+	 * see qep11xxx_pcs_ana_assert().
+	 */
+	ret = qca81xx_pcs_write_mmd(phydev, MDIO_MMD_PMAPMD,
+		QCE1204_PCS_MMD1_MS_LDO0, msldo_0);
+	if (ret < 0)
+		return ret;
+	ret = qca81xx_pcs_write_mmd(phydev, MDIO_MMD_PMAPMD,
+		QCE1204_PCS_MMD1_MS_LDO1, QEP11XXX_MSLDO_1);
+	if (ret < 0)
+		return ret;
+	/* configure SGMII mode or SGMII plus mode */
+	mode_ctrl |= QEP11XXX_SGMII_PHY_MODE;
+	ret = qca81xx_pcs_modify_mmd(phydev, MDIO_MMD_PMAPMD,
+		QCA81XX_PCS_MMD1_MODE_CTRL, QEP11XXX_MODE_CTRL_MASK, mode_ctrl);
+	if (ret < 0)
+		return ret;
+	ret = qca81xx_pcs_modify_mmd(phydev, MDIO_MMD_PMAPMD,
+		QEP11XXX_PCS_MMD1_GMII_DATAPASS_SEL, QEP11XXX_DATAPASS_MASK,
+		QEP11XXX_DATAPASS_SGMII);
+	if (ret < 0)
+		return ret;
+	ret = qca81xx_pcs_modify_mmd(phydev, MDIO_MMD_PMAPMD,
+		QEP11XXX_PCS_MMD1_CHANNEL0_CFG, QEP11XXX_FORCE_SPEED_MASK,
+		QEP11XXX_AUTONEG_ENABLE);
+	if (ret < 0)
+		return ret;
+	/* analog software reset and release */
+	ret = qep11xxx_pcs_ana_assert(phydev, true);
+	if (ret < 0)
+		return ret;
+	usleep_range(1000, 1100);
+	ret = qep11xxx_pcs_ana_assert(phydev, false);
+	if (ret < 0)
+		return ret;
+	/* wait uniphy calibration done */
+	ret = read_poll_timeout(qca81xx_pcs_read_mmd,
+		phy_data, (phy_data & QCA81XX_PCS_MMD1_CALIBRATION_DONE),
+		1000, 100000, true, phydev, MDIO_MMD_PMAPMD,
+		QCA81XX_PCS_MMD1_CALIBRATION4);
+	if (ret < 0)
+		phydev_warn(phydev, "PCS calibration time out!\n");
+
+	return 0;
+}
+
+/**
  * qep11xxx_phy_interface_fix_up - Track the interface mode on the link rate
  * @phydev: PHY device
  *
  * Selects SGMII+ (2500BASEX) at 2.5G and SGMII otherwise, leaving any other
  * configured interface untouched. QEP11XXX drives its own PCS inside the PHY
  * package, reached through the PCS MDIO address rather than the PHY one, so
- * the matching PCS mode set is local to this driver and is not implemented
- * yet.
+ * the matching PCS mode set is local to this driver and is applied here by
+ * qep11xxx_pcs_sgmii_mode_set().
  *
  * Return: 0 on success, negative error code on failure
  */
@@ -3542,13 +3659,8 @@ static int qep11xxx_phy_interface_fix_up(struct phy_device *phydev)
 {
 	phy_interface_t interface_old;
 
-	switch (phydev->interface) {
-	case PHY_INTERFACE_MODE_SGMII:
-	case PHY_INTERFACE_MODE_2500BASEX:
-		break;
-	default:
+	if (!qep11xxx_interface_supported(phydev->interface))
 		return 0;
-	}
 
 	interface_old = phydev->interface;
 	if (phydev->link && phydev->speed == SPEED_2500)
@@ -3559,12 +3671,87 @@ static int qep11xxx_phy_interface_fix_up(struct phy_device *phydev)
 	if (phydev->interface == interface_old)
 		return 0;
 
-	/* TODO: set the PCS to the matching SGMII or SGMII+ mode */
-	dev_warn_ratelimited(&phydev->mdio.dev,
-		"PCS mode set is not implemented, %s link may not pass traffic\n",
-		phy_modes(phydev->interface));
+	return qep11xxx_pcs_sgmii_mode_set(phydev);
+}
 
-	return 0;
+/**
+ * qep11xxx_pcs_adapter_reset - Pulse the SGMII rate adapter
+ * @phydev: PHY device
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+static int qep11xxx_pcs_adapter_reset(struct phy_device *phydev)
+{
+	int ret;
+
+	ret = qca81xx_pcs_modify_mmd(phydev, MDIO_MMD_PMAPMD,
+		QEP11XXX_PCS_MMD1_CHANNEL0_CFG, QEP11XXX_ADAPTER_EN_MASK,
+		QEP11XXX_ADAPTER_DIS);
+	if (ret < 0)
+		return ret;
+	usleep_range(1000, 1100);
+
+	return qca81xx_pcs_modify_mmd(phydev, MDIO_MMD_PMAPMD,
+		QEP11XXX_PCS_MMD1_CHANNEL0_CFG, QEP11XXX_ADAPTER_EN_MASK,
+		QEP11XXX_ADAPTER_EN);
+}
+
+/**
+ * qep11xxx_pcs_ipg_tune_reset - Pulse the SGMII IPG tuning logic
+ * @phydev: PHY device
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+static int qep11xxx_pcs_ipg_tune_reset(struct phy_device *phydev)
+{
+	int ret;
+
+	ret = qca81xx_pcs_modify_mmd(phydev, MDIO_MMD_PMAPMD,
+		QEP11XXX_PCS_MMD1_IPG_CFG, QEP11XXX_IPG_TUNE_EN_MASK,
+		QEP11XXX_IPG_TUNE_DIS);
+	if (ret < 0)
+		return ret;
+	usleep_range(1000, 1100);
+
+	return qca81xx_pcs_modify_mmd(phydev, MDIO_MMD_PMAPMD,
+		QEP11XXX_PCS_MMD1_IPG_CFG, QEP11XXX_IPG_TUNE_EN_MASK,
+		QEP11XXX_IPG_TUNE_EN);
+}
+
+/**
+ * qep11xxx_phy_speed_fix_up - Re-align the datapath after a link change
+ * @phydev: PHY device
+ *
+ * Resets the SGMII rate adapter, the IPG tuning logic and the PHY FIFO so
+ * that all three pick up the rate selected by the latest link change. No
+ * clock gating is done here: unlike the QCE1204 and IPQ52xx paths, QEP11XXX
+ * is an external PHY with no SoC clocks or resets described in DT, and it
+ * has no .probe to acquire them.
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+static int qep11xxx_phy_speed_fix_up(struct phy_device *phydev)
+{
+	int ret;
+
+	if (!qep11xxx_interface_supported(phydev->interface))
+		return 0;
+
+	/* sgmii adapter reset */
+	ret = qep11xxx_pcs_adapter_reset(phydev);
+	if (ret < 0)
+		return ret;
+	/* sgmii ipg tune reset */
+	ret = qep11xxx_pcs_ipg_tune_reset(phydev);
+	if (ret < 0)
+		return ret;
+	/* phy fifo reset */
+	ret = qce1204_phy_fifo_reset(phydev, true);
+	if (ret < 0)
+		return ret;
+	usleep_range(1000, 1100);
+
+	return qce1204_phy_fifo_reset(phydev, false);
 }
 
 /**
@@ -3578,19 +3765,86 @@ static int qep11xxx_phy_interface_fix_up(struct phy_device *phydev)
  */
 int qep11xxx_phy_read_status(struct phy_device *phydev)
 {
-	int ret = 0, old_link = 0;
-
-	old_link = phydev->link;
+	int ret;
+	int old_link = phydev->link;
 
 	ret = qce_phy_read_status(phydev);
 	if (ret < 0)
 		return ret;
-	if (phydev->link != old_link) {
-		ret = qep11xxx_phy_interface_fix_up(phydev);
+	if (phydev->link == old_link)
+		return 0;
+
+	ret = qep11xxx_phy_interface_fix_up(phydev);
+	if (ret < 0)
+		return ret;
+	ret = qep11xxx_phy_speed_fix_up(phydev);
+	if (ret < 0)
+		return ret;
+
+	return 0;
+}
+
+/**
+ * qep11xxx_phy_eee_init - Initialize EEE configuration for QEP11XXX PHY
+ * @phydev: PHY device
+ *
+ * Configures only the common PCS timer registers (2.5G EEE quiet/wake timing
+ * and 1G EEE TX/RX timers). The analog debug registers written by
+ * qce1204_phy_eee_init() are QCE1204-specific analog tuning registers that do
+ * not exist on QEP11XXX and must not be written here.
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+static int qep11xxx_phy_eee_init(struct phy_device *phydev)
+{
+	return qce1204_phy_eee_common_init(phydev);
+}
+
+/**
+ * qep11xxx_phy_config_init - Apply the QEP11XXX power-on configuration
+ * @phydev: PHY device
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+int qep11xxx_phy_config_init(struct phy_device *phydev)
+{
+	int ret = 0;
+
+	ret = qep11xxx_phy_eee_init(phydev);
+	if (ret < 0)
+		return ret;
+	ret = qce1204_phy_10m_dac_init(phydev);
+	if (ret < 0)
+		return ret;
+	ret = qce1204_phy_cdt_thresh_init(phydev);
+	if (ret < 0)
+		return ret;
+	/* 10M speed also use led0 in default as other speeds */
+	ret = phy_modify_mmd(phydev, MDIO_MMD_AN, QCE1204_MMD7_LED0_CTRL,
+		QCE1204_SPEED_10M_ON, QCE1204_SPEED_10M_ON);
+	if (ret < 0)
+		return ret;
+	ret = qca81xx_phy_stats_enable(phydev);
+	if (ret < 0)
+		return ret;
+	/*
+	 * Leave the PCS alone for an interface it cannot serve instead of
+	 * failing config_init(), which would abort phy_init_hw() and so the
+	 * whole PHY attach. This matches the lenient handling in
+	 * qep11xxx_phy_interface_fix_up().
+	 */
+	if (qep11xxx_interface_supported(phydev->interface)) {
+		ret = qep11xxx_pcs_sgmii_mode_set(phydev);
 		if (ret < 0)
 			return ret;
-		/* TODO: re-run the PCS and PHY speed fix up */
+	} else {
+		phydev_warn(phydev,
+			"%s is not supported by the PCS, skipping PCS mode set\n",
+			phy_modes(phydev->interface));
 	}
+	ret = qce1204_phy_soft_reset(phydev);
+	if (ret < 0)
+		return ret;
 
 	return 0;
 }

@@ -279,20 +279,11 @@ struct qca81xx_phy_mdio_data {
 #define QCA81XX_MAC_ADDR_32_47			0x804A
 
 /*PCS MMD1 registers*/
-#define QCA81XX_PCS_MMD1_MODE_CTRL		0x11b
 #define QCA81XX_PCS_MMD1_MODE_MASK		0x1f00
 #define QCA81XX_PCS_MMD1_XPCS_MODE		0x1000
 
 #define QCA81XX_PCS_MMD1_CDA_CONTROL1		0x20
 #define QCA81XX_PCS_MMD1_SSCG_ENABLE		0x8
-
-#define QCA81XX_PCS_MMD1_CALIBRATION4		0x78
-#define QCA81XX_PCS_MMD1_CALIBRATION_DONE	0x80
-
-#define QCA81XX_PCS_MMD1_PLL_POWER_ON_AND_RESET	0x1e0
-#define QCA81XX_PCS_MMD1_ANA_SOFT_RESET_MASK	0x40
-#define QCA81XX_PCS_MMD1_ANA_SOFT_RESET		0
-#define QCA81XX_PCS_MMD1_ANA_SOFT_RELEASE	0x40
 
 /*PCS MMD3 registers*/
 #define QCA81XX_PCS_MMD3_AN_LP_BASE_ABL2	0x14
@@ -558,7 +549,7 @@ static int qca81xx_pcs_address(struct phy_device *phydev)
 	return phydev->mdio.addr + PCS_ADDR_OFFSET;
 }
 
-static int qca81xx_pcs_read_mmd(struct phy_device *phydev,
+int qca81xx_pcs_read_mmd(struct phy_device *phydev,
 	int devad, u32 regnum)
 {
 	int addr = qca81xx_pcs_address(phydev);
@@ -566,7 +557,15 @@ static int qca81xx_pcs_read_mmd(struct phy_device *phydev,
 	return mdiobus_c45_read(phydev->mdio.bus, addr, devad, regnum);
 }
 
-static int qca81xx_pcs_modify_mmd(struct phy_device *phydev,
+int qca81xx_pcs_write_mmd(struct phy_device *phydev,
+	int devad, u32 regnum, u16 val)
+{
+	int addr = qca81xx_pcs_address(phydev);
+
+	return mdiobus_c45_write(phydev->mdio.bus, addr, devad, regnum, val);
+}
+
+int qca81xx_pcs_modify_mmd(struct phy_device *phydev,
 	int devad, u32 regnum, u16 mask, u16 set)
 {
 	int addr = qca81xx_pcs_address(phydev);
@@ -3245,6 +3244,7 @@ int ipq52xx_phy_read_status(struct phy_device *phydev);
 #define QEP11XXX_PHY		0x004dd110
 
 int qep11xxx_phy_read_status(struct phy_device *phydev);
+int qep11xxx_phy_config_init(struct phy_device *phydev);
 
 static struct phy_driver qcom_phy_driver[] = {
 {
@@ -3334,6 +3334,7 @@ static struct phy_driver qcom_phy_driver[] = {
 	.led_hw_control_set = qca81xx_led_hw_control_set,
 	.led_hw_control_get = qca81xx_led_hw_control_get,
 	.led_polarity_set = qca81xx_led_polarity_set,
+	.config_init = qep11xxx_phy_config_init,
 },
 {
 	PHY_ID_MATCH_EXACT(IPQ52XX_PHY),
