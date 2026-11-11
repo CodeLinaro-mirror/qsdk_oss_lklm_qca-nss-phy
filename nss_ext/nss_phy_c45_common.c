@@ -1913,6 +1913,11 @@ restore:
 				NSS_PHY_MMD3_PHY_PMA_MONITOR_EN0, 0);
 	}
 	if (ms_forced) {
+		/* Restoring the role restarts autoneg; let the forced-slave link
+		 * settle first or the hardware logs a false AN failure.
+		 */
+		if (link_up)
+			nss_phy_msleep(3000);
 		if (is_c45)
 			nss_phy_c45_common_ms_set(nss_phydev, prev_ms_mode);
 		else

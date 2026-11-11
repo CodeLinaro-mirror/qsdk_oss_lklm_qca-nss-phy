@@ -140,8 +140,18 @@ static ssize_t nss_phy_ext_state_show(struct device *dev, struct device_attribut
 		}
 	}
 
-	/* clk_ppm_offset_get is intrusive: it forces slave mode and restarts AN,
-	 * disrupting any live link for up to ~15 s when the PHY is currently master.
+	/* clk_ppm_offset_get is intrusive: when the PHY is currently master it
+	 * forces slave mode and restarts AN twice, so this read blocks for up to
+	 * ~18 s (up to 15 s waiting for the forced-slave link, ~0.1 s to latch
+	 * the offset, then a ~3 s settle before the role is restored).  The link
+	 * stays down for several seconds longer than that, because the restore
+	 * only kicks off the final AN - it does not wait for it to complete.
+	 *
+	 * The restore rewrites the previous master/slave configuration, but the
+	 * role the link then resolves to is up to AN: a link configured as
+	 * NSS_PHY_MS_AUTO can come back as slave and stay there, which makes
+	 * later reads take the cheap already-slave path.
+	 *
 	 * Reading this sysfs attribute on an active link is intentional for
 	 * lab/debug use only.
 	 */
