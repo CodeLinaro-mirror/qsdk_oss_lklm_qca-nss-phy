@@ -3527,17 +3527,23 @@ int ipq52xx_phy_config_init(struct phy_device *phydev)
 }
 
 /**
- * qep11xxx_interface_supported - Test whether the PCS can serve an interface
+ * qep11xxx_pcs_interface_supported - Test whether the PCS serves an interface
  * @interface: PHY interface mode
  *
- * The QEP11XXX PCS only implements SGMII (1G and below) and SGMII+
- * (2500BASEX). Any other "phy-mode" leaves the PCS untouched, so this
- * predicate gates every PCS access on the config_init() and read_status()
- * paths alike.
+ * The uniphy PCS that QEP11XXX drives on its MAC-facing side only implements
+ * SGMII (1G and below) and SGMII+ (2500BASEX). Any other "phy-mode" leaves it
+ * untouched, so this predicate gates every uniphy access on the config_init()
+ * and read_status() paths alike. In particular it is false for the RGMII
+ * modes, which are a parallel interface with no serdes to configure and are
+ * set up once by qep11xxx_rgmii_config_init().
  *
- * Return: true if the PCS supports @interface
+ * This says nothing about the line-side PCS (Clause 45 MMD 3), which exists
+ * for 1000BASE-T and 2.5GBASE-T whatever the MAC-facing interface is and is
+ * still programmed on the RGMII path, for example by qep11xxx_phy_eee_init().
+ *
+ * Return: true if the uniphy PCS supports @interface
  */
-static bool qep11xxx_interface_supported(phy_interface_t interface)
+static bool qep11xxx_pcs_interface_supported(phy_interface_t interface)
 {
 	return interface == PHY_INTERFACE_MODE_SGMII ||
 		interface == PHY_INTERFACE_MODE_2500BASEX;
@@ -3573,7 +3579,7 @@ static int qep11xxx_pcs_ana_assert(struct phy_device *phydev, bool assert)
  * in PHY mode, routes the GMII datapath, enables rate auto-negotiation and
  * then pulses the analog soft reset and waits for the uniphy calibration to
  * complete. Must only be called for an interface accepted by
- * qep11xxx_interface_supported().
+ * qep11xxx_pcs_interface_supported().
  *
  * Return: 0 on success, negative error code on failure
  */
@@ -3666,7 +3672,7 @@ static int qep11xxx_phy_interface_fix_up(struct phy_device *phydev)
 {
 	phy_interface_t interface_old;
 
-	if (!qep11xxx_interface_supported(phydev->interface))
+	if (!qep11xxx_pcs_interface_supported(phydev->interface))
 		return 0;
 
 	interface_old = phydev->interface;
@@ -3804,7 +3810,7 @@ static int qep11xxx_phy_speed_fix_up(struct phy_device *phydev)
 	bool clk_en = false;
 	int ret;
 
-	if (!qep11xxx_interface_supported(phydev->interface))
+	if (!qep11xxx_pcs_interface_supported(phydev->interface))
 		return 0;
 
 	if (phydev->link) {
@@ -3940,6 +3946,58 @@ static int qep11xxx_phy_eee_init(struct phy_device *phydev)
 }
 
 /**
+ * qep11xxx_rgmii_config_init - Put the MAC-facing interface into RGMII mode
+ * @phydev: PHY device
+ *
+ * Enables the RGMII datapath, drives the RGMII output pins and applies the
+ * internal clock delays implied by the "phy-mode": RGMII_ID delays both
+ * directions, RGMII_RXID and RGMII_TXID delay one each, and plain RGMII
+ * delays neither because the board is expected to supply the skew.
+ *
+ * Both delay bits are always written, not only when a delay is wanted, so
+ * that re-running config_init() for a different RGMII variant cannot leave a
+ * stale delay applied.
+ *
+ * RGMII bypasses the uniphy PCS, so none of the PCS or GMII clock programming
+ * on the SGMII path applies here. qep11xxx_pcs_interface_supported() is false
+ * for these modes and so keeps the link-change fix ups off this interface.
+ *
+ * Return: 0 on success, negative error code on failure
+ */
+static int qep11xxx_rgmii_config_init(struct phy_device *phydev)
+{
+	bool rx_delay, tx_delay;
+	int ret;
+
+	rx_delay = phydev->interface == PHY_INTERFACE_MODE_RGMII_ID ||
+		phydev->interface == PHY_INTERFACE_MODE_RGMII_RXID;
+	tx_delay = phydev->interface == PHY_INTERFACE_MODE_RGMII_ID ||
+		phydev->interface == PHY_INTERFACE_MODE_RGMII_TXID;
+
+	/* switch the MAC-facing datapath to RGMII */
+	ret = qca81xx_phy_debug_modify(phydev, QEP11XXX_DEBUG_RGMII_MODE_CTRL,
+		QEP11XXX_RGMII_MODE_EN, QEP11XXX_RGMII_MODE_EN);
+	if (ret < 0)
+		return ret;
+	/* enable the RGMII output pins */
+	ret = phy_modify_mmd(phydev, MDIO_MMD_AN, QEP11XXX_MMD7_RGMII_OUT_CTRL,
+		QEP11XXX_RGMII_OUT_EN, QEP11XXX_RGMII_OUT_EN);
+	if (ret < 0)
+		return ret;
+	/* RX clock internal delay */
+	ret = qca81xx_phy_debug_modify(phydev, QEP11XXX_DEBUG_RGMII_RX_CTRL,
+		QEP11XXX_RGMII_RX_CLK_DLY_EN_MASK,
+		rx_delay ? QEP11XXX_RGMII_RX_CLK_DLY_EN : 0);
+	if (ret < 0)
+		return ret;
+
+	/* TX clock internal delay */
+	return qca81xx_phy_debug_modify(phydev, QEP11XXX_DEBUG_RGMII_TX_CTRL,
+		QEP11XXX_RGMII_TX_CLK_DLY_EN,
+		tx_delay ? QEP11XXX_RGMII_TX_CLK_DLY_EN : 0);
+}
+
+/**
  * qep11xxx_phy_config_init - Apply the QEP11XXX power-on configuration
  * @phydev: PHY device
  *
@@ -3977,18 +4035,23 @@ int qep11xxx_phy_config_init(struct phy_device *phydev)
 	if (ret < 0)
 		return ret;
 	/*
-	 * Leave the PCS alone for an interface it cannot serve instead of
-	 * failing config_init(), which would abort phy_init_hw() and so the
-	 * whole PHY attach. This matches the lenient handling in
+	 * Set up whichever of the two datapaths the "phy-mode" asks for. An
+	 * interface neither of them can serve is warned about rather than
+	 * failed, because returning an error here aborts phy_init_hw() and so
+	 * the whole PHY attach. This matches the lenient handling in
 	 * qep11xxx_phy_interface_fix_up().
 	 */
-	if (qep11xxx_interface_supported(phydev->interface)) {
+	if (phy_interface_mode_is_rgmii(phydev->interface)) {
+		ret = qep11xxx_rgmii_config_init(phydev);
+		if (ret < 0)
+			return ret;
+	} else if (qep11xxx_pcs_interface_supported(phydev->interface)) {
 		ret = qep11xxx_pcs_sgmii_mode_set(phydev);
 		if (ret < 0)
 			return ret;
 	} else {
 		phydev_warn(phydev,
-			"%s is not supported by the PCS, skipping PCS mode set\n",
+			"%s is not supported, skipping interface init\n",
 			phy_modes(phydev->interface));
 	}
 	ret = qce1204_phy_soft_reset(phydev);
