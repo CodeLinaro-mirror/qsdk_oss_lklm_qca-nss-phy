@@ -9,6 +9,41 @@
 #include <linux/phy.h>
 #include <linux/build_bug.h>
 
+/*SOC GCC registers*/
+#define GCC_E2S_TX_CMD_RCGR			0x800000
+#define GCC_E2S_TX_CFG_RCGR			0x800004
+#define GCC_E2S_TX_DIV_CDIVR			0x800008
+#define GCC_E2S_SRDS_CH0_RX_CBCR		0x800010
+#define GCC_E2S_GEPHY_TX_CBCR			0x800014
+#define GCC_E2S_RX_CMD_RCGR			0x800018
+#define GCC_E2S_RX_CFG_RCGR			0x80001c
+#define GCC_E2S_RX_DIV_CDIVR			0x800020
+#define GCC_E2S_SRDS_CH0_TX_CBCR		0x800028
+#define GCC_E2S_GEPHY_RX_CBCR			0x80002c
+#define GCC_AHB_CMD_RCGR			0x80003c
+#define GCC_AHB_CFG_RCGR			0x800040
+#define AHB_CLK_50M				0
+#define AHB_CLK_104M				0x305
+#define GCC_SRDS_SYS_CBCR			0x80007c
+#define GCC_GEPHY_SYS_CBCR			0x800080
+#define GCC_SEC_CTRL_CMD_RCGR			0x800088
+#define GCC_SEC_CTRL_CFG_RCGR			0x80008c
+#define GCC_SERDES_CTL				0x80030C
+
+#define GCC_E2S_SRC_MASK			GENMASK(10, 8)
+#define GCC_E2S_SRC0_REF_50MCLK			0
+#define GCC_E2S_SRC1_EPHY_TXCLK			1
+#define GCC_E2S_SRC2_EPHY_RXCLK			2
+#define GCC_E2S_SRC3_SRDS_TXCLK			3
+#define GCC_E2S_SRC4_SRDS_RXCLK			4
+
+#define SRC_DIV_MASK				GENMASK(4, 0)
+#define CLK_DIV_MASK				GENMASK(3, 0)
+#define CLK_CMD_UPDATE				BIT(0)
+#define GCC_CLK_ENABLE				0x1
+#define GCC_CLK_ARES				0x4
+#define XPCS_PWR_ARES				0x1
+
 /*PCS MMD1 registers*/
 #define QCA81XX_PCS_MMD1_MODE_CTRL		0x11b
 #define QCA81XX_PCS_MMD1_CALIBRATION4		0x78
@@ -152,6 +187,12 @@ void qca81xx_thermal_check(struct phy_device *phydev);
 int qca81xx_phy_master_slave_set(struct phy_device *phydev);
 int qca81xx_phy_master_slave_get(struct phy_device *phydev);
 
+int qca81xx_pcs_clk_en_set(struct phy_device *phydev, bool enable);
+int qca81xx_pcs_clk_reset(struct phy_device *phydev);
+int qca81xx_pcs_sysclk_en_set(struct phy_device *phydev, bool enable);
+int qca81xx_pcs_sysclk_reset(struct phy_device *phydev);
+int qca81xx_phy_clk_en_set(struct phy_device *phydev, bool enable);
+int qca81xx_phy_clk_reset(struct phy_device *phydev);
 int qca81xx_pcs_read_mmd(struct phy_device *phydev, int devad, u32 regnum);
 int qca81xx_pcs_write_mmd(struct phy_device *phydev, int devad, u32 regnum,
 	u16 val);

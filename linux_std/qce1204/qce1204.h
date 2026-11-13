@@ -236,4 +236,5 @@ int ipq52xx_phy_read_status(struct phy_device *phydev);
 
 int qep11xxx_phy_read_status(struct phy_device *phydev);
 int qep11xxx_phy_config_init(struct phy_device *phydev);
+int qep11xxx_phy_probe(struct phy_device *phydev);
 #endif /* _QCE1204_H_ */
