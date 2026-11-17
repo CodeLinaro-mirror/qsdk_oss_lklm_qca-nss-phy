@@ -623,6 +623,7 @@ u32 qca81xx_soc_read(struct phy_device *phydev, u32 reg)
 
 	return val;
 }
+EXPORT_SYMBOL_GPL(qca81xx_soc_read);
 
 int __qca81xx_soc_write(struct phy_device *phydev,
 	u32 reg, u32 val)
