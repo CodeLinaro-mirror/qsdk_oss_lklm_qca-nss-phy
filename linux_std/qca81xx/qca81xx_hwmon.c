@@ -81,11 +81,6 @@ static long qca81xx_hwmon_temp_read(struct phy_device *phydev, int sensor_id)
 	if (sensor_id >= QCA81XX_SENSORS_NUM)
 		return -EOPNOTSUPP;
 	phy_lock_mdio_bus(phydev);
-	__qca81xx_soc_modify(phydev, TSENS_CTRL,
-		TSENS_GLOBAL_EN | SENSORS_EN | TSENS_SW_RST,
-		TSENS_GLOBAL_EN | SENSORS_EN | TSENS_SW_RST);
-	__qca81xx_soc_modify(phydev, TSENS_CTRL, TSENS_SW_RST, 0);
-	usleep_range(1000, 2000);	/* wait for TSENS to stabilize after SW reset */
 	phy_data = __qca81xx_soc_read(phydev, TSENS_0_STATUS + 4 * sensor_id);
 	code = phy_data & LAST_TEMP_MASK;
 	phy_data = __qca81xx_soc_read(phydev, TSENS_0_CONVERSION + 4 * sensor_id);
@@ -94,7 +89,6 @@ static long qca81xx_hwmon_temp_read(struct phy_device *phydev, int sensor_id)
 	/* slope = 921600/diff_90c encodes 0.1°C per ADC code × 1024;
 	 * multiply by 100 to convert to milli-Celsius as hwmon requires. */
 	temp = (code - czero) * slope >> 10;
-	__qca81xx_soc_modify(phydev, TSENS_CTRL, TSENS_GLOBAL_EN | SENSORS_EN, 0);
 	phy_unlock_mdio_bus(phydev);
 
 	temp *= 100;
@@ -265,6 +259,12 @@ int qca81xx_hwmon_hw_init(struct phy_device *phydev)
 		CZERO_MASK | SLOPE_MASK | SHIFT_MASK, ts2_conv_ctrl);
 	qca81xx_soc_modify(phydev, VDD4BLOW_EN,
 		POWER_DOWN | POWER_EN, POWER_DOWN);
+
+	qca81xx_soc_modify(phydev, TSENS_CTRL,
+		TSENS_GLOBAL_EN | SENSORS_EN | TSENS_SW_RST,
+		TSENS_GLOBAL_EN | SENSORS_EN | TSENS_SW_RST);
+	qca81xx_soc_modify(phydev, TSENS_CTRL, TSENS_SW_RST, 0);
+	usleep_range(1000, 2000);
 
 	return 0;
 }
