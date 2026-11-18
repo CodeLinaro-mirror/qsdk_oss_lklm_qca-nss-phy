@@ -62,11 +62,6 @@ static long qce1204_hwmon_temp_read(struct phy_device *phydev, int sensor_id)
 		return -EOPNOTSUPP;
 	index = qce1204_phy_channel_get(phydev);
 	phy_lock_mdio_bus(phydev);
-	__qce1204_soc_modify(phydev, QCE1204_TSENS_CTRL,
-		QCE1204_TSENS_GLOBAL_EN | QCE1204_TSENSORS_EN,
-		QCE1204_TSENS_GLOBAL_EN | QCE1204_TSENSORS_EN);
-	/* Allow all sensors (SOC and PHY) to stabilize after TSENS_CTRL enable */
-	usleep_range(1000, 2000);
 	if (sensor_id == 0) {
 		phy_data0 = __qce1204_soc_read(phydev, QCE1204_TSENS_0_STATUS);
 		phy_data1 = __qce1204_soc_read(phydev, QCE1204_TSENS_0_CONVERSION);
@@ -80,7 +75,6 @@ static long qce1204_hwmon_temp_read(struct phy_device *phydev, int sensor_id)
 	/* slope = 921600/diff_90c encodes 0.1°C per ADC code × 1024;
 	 * multiply by 100 to convert to milli-Celsius as hwmon requires. */
 	temp = (code - czero) * slope >> 10;
-	__qce1204_soc_modify(phydev, QCE1204_TSENS_CTRL, QCE1204_TSENS_GLOBAL_EN | QCE1204_TSENSORS_EN, 0);
 	phy_unlock_mdio_bus(phydev);
 
 	temp *= 100;
@@ -353,6 +347,11 @@ int qce1204_hwmon_hw_init_once(struct phy_device *phydev)
 	qce1204_soc_modify(phydev, QCE1204_TSENS_0_CONVERSION,
 			   QCE1204_CZERO_MASK | QCE1204_SLOPE_MASK,
 			   czero | (slope << 10));
+
+	qce1204_soc_modify(phydev, QCE1204_TSENS_CTRL,
+			   QCE1204_TSENS_GLOBAL_EN | QCE1204_TSENSORS_EN,
+			   QCE1204_TSENS_GLOBAL_EN | QCE1204_TSENSORS_EN);
+	usleep_range(1000, 2000);
 
 	return 0;
 }
