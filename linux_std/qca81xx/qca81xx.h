@@ -160,6 +160,16 @@ struct qca81xx_private {
 	long temp_warn_mdeg[QCA81XX_SENSORS_NUM];	/* milli-C, default 100000 */
 	long temp_crit_mdeg[QCA81XX_SENSORS_NUM];	/* milli-C, default 120000 */
 	bool temp_shutdown_latched;			/* set on shutdown, cleared on auto-recover */
+	struct mutex temp_lock;				/* protects temp_monitor_en */
+	/*
+	 * Per-sensor monitoring switch, exported as tempX_enable.  When false,
+	 * tempX_input returns -ENODATA and qca81xx_thermal_check() skips that
+	 * sensor.  TSENS itself is enabled as a whole, so the block only goes
+	 * off once every sensor is disabled.  Written under temp_lock; read
+	 * from the hwmon path without it, where being one poll stale is
+	 * harmless.
+	 */
+	bool temp_monitor_en[QCA81XX_SENSORS_NUM];
 #endif
 };
 
