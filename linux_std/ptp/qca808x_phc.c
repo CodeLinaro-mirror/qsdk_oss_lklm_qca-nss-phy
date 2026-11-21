@@ -15,8 +15,10 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/if_vlan.h>
+#include <linux/ktime.h>
 #include <linux/net_tstamp.h>
 #include <linux/of.h>
 #include <linux/phy.h>
@@ -65,6 +67,15 @@
 #define QCA808X_PPSOUT_POLL_US			10000
 #define QCA808X_PPSOUT_EDGE_TIMEOUT_MS		1100
 #define QCA808X_PPSOUT_MUX_DELAY_MS		600
+
+/* PTP_CLK_REQ_PPS: the PHC is sampled QCA808X_PPS_LATE_NS after its second
+ * boundary, reached by a delayed work QCA808X_PPS_EARLY_NS before it plus a
+ * fine sleep. A sample later than QCA808X_PPS_MAX_NS after the boundary is
+ * dropped, as phc2sys rejects a PPS event read 10 ms after the PHC second.
+ */
+#define QCA808X_PPS_EARLY_NS			(30 * NSEC_PER_MSEC)
+#define QCA808X_PPS_LATE_NS			(500 * NSEC_PER_USEC)
+#define QCA808X_PPS_MAX_NS			(5 * NSEC_PER_MSEC)
 
 /* AFE ADC has the different clock frequency supplied on the different
  * link speed.
@@ -198,6 +209,11 @@
 
 /* Maximum time (ms) to wait for a TX PTP timestamp before dropping the SKB */
 #define QCA808X_TX_TS_TIMEOUT_MS		200
+/* Time budget (us) of one TX timestamp ready polling pass */
+#define QCA808X_TX_TS_POLL_US			2000
+/* Timestamp registers holding sec, nsec and msg_type (without frac nsec) */
+#define QCA808X_TS_REGS_NO_FSEC			6
+#define QCA808X_TS_REGS_ALL			7
 #define QCE1204_GPIO_P0_PPS_OUT			8
 #define QCE1204_GPIO_PPS_IN			7
 
@@ -219,6 +235,8 @@ struct qca808x_ptp_info {
 	bool hwts_active;
 	bool perout_active;
 	struct delayed_work pin_work;
+	struct delayed_work pps_work;
+	time64_t pps_last_sec;
 };
 
 struct qca808x_ptp_cb {
@@ -359,8 +377,11 @@ static int qca808x_ptp_clock_incval_mode_set(struct phy_device *phydev,
 			      enable ? QCA808X_RTC_EXT_INCVAL_SYNC_MODE : 0);
 }
 
-static int qca808x_ptp_seqid_get(struct phy_device *phydev, int ts_type,
-				 u16 *seq_id)
+/* The timestamp register helpers below must be called with the MDIO bus
+ * lock held, so that a full timestamp is read in one bus lock section.
+ */
+static int __qca808x_ptp_seqid_get(struct phy_device *phydev, int ts_type,
+				   u16 *seq_id)
 {
 	int data;
 	u32 reg;
@@ -385,7 +406,7 @@ static int qca808x_ptp_seqid_get(struct phy_device *phydev, int ts_type,
 			return -EINVAL;
 	}
 
-	data = phy_read_mmd(phydev, MDIO_MMD_PCS, reg);
+	data = __phy_read_mmd(phydev, MDIO_MMD_PCS, reg);
 	if (data < 0)
 		return data;
 
@@ -394,8 +415,8 @@ static int qca808x_ptp_seqid_get(struct phy_device *phydev, int ts_type,
 	return 0;
 }
 
-static int qca808x_ptp_portid_get(struct phy_device *phydev, int ts_type,
-				  u64 *clock_id, u16 *port_num)
+static int __qca808x_ptp_portid_get(struct phy_device *phydev, int ts_type,
+				    u64 *clock_id, u16 *port_num)
 
 {
 	u64 clock_id_value = 0;
@@ -429,7 +450,7 @@ static int qca808x_ptp_portid_get(struct phy_device *phydev, int ts_type,
 	{
 		int inddex;
 		for (index = 0; index < 4; index++) {
-			data = phy_read_mmd(phydev, MDIO_MMD_PCS, reg + index);
+			data = __phy_read_mmd(phydev, MDIO_MMD_PCS, reg + index);
 			if (data < 0)
 				return data;
 
@@ -438,7 +459,7 @@ static int qca808x_ptp_portid_get(struct phy_device *phydev, int ts_type,
 	}
 #endif
 
-	data = phy_read_mmd(phydev, MDIO_MMD_PCS, reg + 4);
+	data = __phy_read_mmd(phydev, MDIO_MMD_PCS, reg + 4);
 	if (data < 0)
 		return data;
 
@@ -448,8 +469,8 @@ static int qca808x_ptp_portid_get(struct phy_device *phydev, int ts_type,
 	return 0;
 }
 
-static int qca808x_ptp_msgtype_timestamp_get(struct phy_device *phydev, int ts_type,
-					     struct qca808x_hwts *hwts)
+static int __qca808x_ptp_msgtype_timestamp_get(struct phy_device *phydev, int ts_type,
+					       int nregs, struct qca808x_hwts *hwts)
 {
 	u32 nsec_tmp = 0, fsec_tmp = 0;
 	int data, index, msg_type;
@@ -476,8 +497,8 @@ static int qca808x_ptp_msgtype_timestamp_get(struct phy_device *phydev, int ts_t
 			return -EINVAL;
 	}
 
-	for (index = 0; index < 7; index++) {
-		data = phy_read_mmd(phydev, MDIO_MMD_PCS, reg + index);
+	for (index = 0; index < nregs; index++) {
+		data = __phy_read_mmd(phydev, MDIO_MMD_PCS, reg + index);
 		if (data < 0)
 			return data;
 
@@ -518,15 +539,15 @@ static int qca808x_read_hwts(struct phy_device *phydev, int ts_type,
 	u64 clock_id = 0;
 	int ret;
 
-	ret = qca808x_ptp_msgtype_timestamp_get(phydev, ts_type, hwts);
-	if (ret)
-		return ret;
-
-	ret = qca808x_ptp_seqid_get(phydev, ts_type, &seq_id);
-	if (ret)
-		return ret;
-
-	ret = qca808x_ptp_portid_get(phydev, ts_type, &clock_id, &port_num);
+	phy_lock_mdio_bus(phydev);
+	ret = __qca808x_ptp_msgtype_timestamp_get(phydev, ts_type,
+						  QCA808X_TS_REGS_ALL, hwts);
+	if (!ret)
+		ret = __qca808x_ptp_seqid_get(phydev, ts_type, &seq_id);
+	if (!ret)
+		ret = __qca808x_ptp_portid_get(phydev, ts_type, &clock_id,
+					       &port_num);
+	phy_unlock_mdio_bus(phydev);
 	if (ret)
 		return ret;
 
@@ -545,8 +566,35 @@ static bool qca808x_match_hwts(struct ptp_header *header, int type,
 	       be16_to_cpu(header->source_port_identity.port_number) == hwts->port_number;
 }
 
+/* Read the TX timestamp with the minimum number of MDIO accesses.
+ *
+ * Only one TX timestamp slot exists and it always records the local port, so
+ * the port identity is not read, and the unused fractional nanosecond
+ * register is skipped. This keeps the time between the packet egress and
+ * the TX timestamp delivery to the socket as short as possible.
+ */
+static int __qca808x_read_tx_hwts(struct phy_device *phydev,
+				  struct qca808x_hwts *hwts)
+{
+	int ret;
+
+	ret = __qca808x_ptp_msgtype_timestamp_get(phydev, PTP_TS_TX0,
+						  QCA808X_TS_REGS_NO_FSEC, hwts);
+	if (ret)
+		return ret;
+
+	return __qca808x_ptp_seqid_get(phydev, PTP_TS_TX0, &hwts->seq_id);
+}
+
+static bool qca808x_match_tx_hwts(struct ptp_header *header, int type,
+				  struct qca808x_hwts *hwts)
+{
+	return be16_to_cpu(header->sequence_id) == hwts->seq_id &&
+	       ptp_get_msgtype(header, type) == hwts->msg_type;
+}
+
 /**
- * qca808x_ptp_tx_ts_ready - Read TX PTP timestamp ready interrupt status.
+ * __qca808x_ptp_tx_ts_ready - Read TX PTP timestamp ready interrupt status.
  *
  * Reads register 0x13 bit2 which is set by the PHY hardware when a TX PTP
  * timestamp has been captured. This bit is read-to-clear, so reading it also
@@ -556,51 +604,63 @@ static bool qca808x_match_hwts(struct ptp_header *header, int type,
  *   QCA8081, QCA8084: MII clause 22 direct register (phy_read)
  *   QCA8111, QCE1204: MMD 0x1f (MDIO_MMD_VEND2) clause 45 (phy_read_mmd)
  *
- * Returns 1 if timestamp is ready, 0 if not ready, negative on error.
+ * The caller must hold the MDIO bus lock.
+ *
+ * Returns 1 if timestamp is ready, 0 if not ready or on error.
  */
-static int qca808x_ptp_tx_ts_ready(struct phy_device *phydev)
+static int __qca808x_ptp_tx_ts_ready(struct phy_device *phydev)
 {
 	int status;
 
 	if (phydev_id_compare(phydev, QCA8081_PHY_ID) ||
 	    phydev_id_compare(phydev, QCA8084_PHY_ID)) {
 		/* QCA8081/QCA8084: MII clause 22 direct register access */
-		status = phy_read(phydev, QCA808X_INTR_STATUS);
+		status = __phy_read(phydev, QCA808X_INTR_STATUS);
 	} else {
 		/* QCA8111/QCE1204: MMD 0x1f (MDIO_MMD_VEND2) clause 45 access */
-		status = phy_read_mmd(phydev, MDIO_MMD_VEND2, QCA808X_INTR_STATUS);
+		status = __phy_read_mmd(phydev, MDIO_MMD_VEND2, QCA808X_INTR_STATUS);
 	}
 
+	if (status < 0)
+		return 0;
+
 	return (status & QCA808X_PTP_TX_TS_READY) ? 1 : 0;
+}
+
+static int qca808x_ptp_tx_ts_ready(struct phy_device *phydev)
+{
+	int ret;
+
+	phy_lock_mdio_bus(phydev);
+	ret = __qca808x_ptp_tx_ts_ready(phydev);
+	phy_unlock_mdio_bus(phydev);
+
+	return ret;
 }
 
 /**
  * tx_timestamp_work - Process pending TX PTP timestamp SKBs.
  *
  * The PHY's TX timestamp interrupt bit (QCA808X_INTR_STATUS bit2) is
- * read-to-clear.  The original implementation polled it up to 100 times
- * inside a per-SKB loop: once the bit was consumed on a mismatch the
- * remaining iterations always returned "not ready", causing the SKB to be
- * dropped and ptp4l to retransmit the Delay_Req with a new sequence ID.
+ * read-to-clear, so it is never re-read once it has been seen set.
  *
- * At 6.25 MHz MDIO, one register read takes ~10 µs, so 100 iterations
- * provide ~1 ms of polling enough for the PHY to capture the timestamp.
- * Replacing the loop with a single read caused a regression because the
- * kworker (a low-priority kthread) is not guaranteed to be rescheduled
- * within the ~1 ms window the PHY needs.
- *
- * This implementation:
- *  1. Expires timed-out SKBs from the front of the queue.
- *  2. Polls the interrupt bit up to 100 times (~1 ms), breaking as soon as
- *     it is set.  The bit is read-to-clear, so we stop immediately after
- *     the first successful read we do NOT re-read it in the same pass.
- *  3. If not ready after 100 polls, returns true so do_aux_work reschedules
- *     after 1 jiffie (better than dropping the SKB immediately).
- *  4. If ready, reads the timestamp once and walks the queue to find the
- *     matching SKB, dropping any stale entries whose timestamps were
- *     overwritten by a newer packet.
- *  5. Returns true if more SKBs remain, so the work is rescheduled to
- *     collect the next timestamp.
+ * ptp4l only waits tx_timestamp_timeout (10 ms by default) for the TX
+ * timestamp, so this path is latency critical:
+ *  1. Expire timed-out SKBs from the front of the queue.
+ *  2. Poll the interrupt bit for up to QCA808X_TX_TS_POLL_US. The budget is
+ *     time based since the cost of one MDIO read depends on the bus (sleeping
+ *     MDIO controller vs AHB access). The ready bit and, once it is set, the
+ *     timestamp registers are read in one MDIO bus lock section. The bus is
+ *     shared with other PHYs that are polled by phylib and SSDK, taking the
+ *     lock once per poll avoids waiting behind those accesses for each of
+ *     the timestamp registers.
+ *  3. If not ready, return true so that do_aux_work re-runs immediately.
+ *     Waiting for the next jiffy (10 ms at HZ=100) alone exceeds the ptp4l
+ *     timeout.
+ *  4. If ready, walk the queue to find the SKB matching the timestamp,
+ *     dropping any stale entries whose timestamps were overwritten by a
+ *     newer packet.
+ *  5. Return true if more SKBs remain, so the next timestamp is collected.
  */
 static bool tx_timestamp_work(struct qca808x_ptp_info *ptp_info)
 {
@@ -608,9 +668,11 @@ static bool tx_timestamp_work(struct qca808x_ptp_info *ptp_info)
 	struct qca808x_hwts hwts = {};
 	struct qca808x_ptp_cb *ptp_cb;
 	struct timespec64 ts;
+	struct phy_device *phydev = ptp_info->phydev;
 	struct sk_buff *skb;
 	bool ts_ready = false;
-	int ret, times;
+	ktime_t deadline;
+	int ret = 0;
 
 	memset(&shhwtstamps, 0, sizeof(shhwtstamps));
 
@@ -632,29 +694,34 @@ static bool tx_timestamp_work(struct qca808x_ptp_info *ptp_info)
 		return false;
 
 	/* Step 2: Poll for the TX timestamp interrupt bit (read-to-clear).
-	 * At 6.25 MHz MDIO, 100 reads ≈ 1 ms enough for the PHY to capture
-	 * the timestamp.  Break as soon as the bit is set; do NOT re-read the
-	 * register after it has been cleared.
+	 * Break as soon as the bit is set; do NOT re-read the register after
+	 * it has been cleared.
 	 *
-	 * For AHB-based PHYs (IPQ52XX_PHY), Insert a 10 µs delay per iteration
-	 * to restore the ~1 ms polling window the algorithm was designed for.
+	 * Step 3: Once the bit is set, read the timestamp in the same bus lock
+	 * section.
+	 *
+	 * For AHB-based PHYs (IPQ52XX_PHY), the register access is fast, so
+	 * insert a 10 us delay per iteration to avoid hammering the register.
 	 */
-	for (times = 0; times < 100; times++) {
-		if (qca808x_ptp_tx_ts_ready(ptp_info->phydev)) {
-			ts_ready = true;
-			break;
-		}
+	deadline = ktime_add_us(ktime_get(), QCA808X_TX_TS_POLL_US);
+	do {
+		phy_lock_mdio_bus(phydev);
+		ts_ready = __qca808x_ptp_tx_ts_ready(phydev);
+		if (ts_ready)
+			ret = __qca808x_read_tx_hwts(phydev, &hwts);
+		phy_unlock_mdio_bus(phydev);
 
-		if (phy_id_compare(ptp_info->phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
+		if (ts_ready)
+			break;
+
+		if (phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
 				   IPQ52XX_PHY_ID, 0x00ffffff))
 			udelay(10);
-	}
+	} while (ktime_before(ktime_get(), deadline));
 
 	if (!ts_ready)
-		return true;	/* Not ready after ~1 ms reschedule after 1 jiffie */
+		return true;	/* Not ready yet, re-run the work immediately */
 
-	/* Step 3: Timestamp is ready read it once. */
-	ret = qca808x_read_hwts(ptp_info->phydev, PTP_TS_TX0, &hwts);
 	if (ret)
 		return !skb_queue_empty(&ptp_info->tx_queue);
 
@@ -664,7 +731,7 @@ static bool tx_timestamp_work(struct qca808x_ptp_info *ptp_info)
 	while ((skb = skb_dequeue(&ptp_info->tx_queue))) {
 		ptp_cb = (struct qca808x_ptp_cb *)skb->cb;
 
-		if (qca808x_match_hwts(ptp_cb->header, ptp_cb->ptp_type, &hwts)) {
+		if (qca808x_match_tx_hwts(ptp_cb->header, ptp_cb->ptp_type, &hwts)) {
 			ts.tv_sec  = hwts.sec;
 			ts.tv_nsec = hwts.nsec;
 			shhwtstamps.hwtstamp = ns_to_ktime(timespec64_to_ns(&ts));
@@ -802,28 +869,59 @@ static int qca808x_ptp_settime(struct ptp_clock_info *ptp,
 	return 0;
 }
 
-static int qca808x_ptp_gettime(struct ptp_clock_info *ptp,
-			       struct timespec64 *ts)
+/**
+ * qca808x_ptp_gettimex() - Read the PHC time with system timestamps
+ * @ptp: PTP clock info
+ * @ts: returned PHC time
+ * @sts: returned system timestamps around the PHC sample, may be NULL
+ *
+ * The RTC is read by 5 MDIO reads, starting with the high seconds
+ * register, which is taken as the point where the RTC is sampled. The
+ * system time is only taken around that first read, so that the bus lock
+ * wait and the remaining reads are not counted into the PHC to system
+ * time offset measurement, e.g. by phc2sys. All reads are done in one
+ * MDIO bus lock section, so that other bus users can't delay the reads
+ * after the sample.
+ *
+ * Return: 0 on success, negative error code on MDIO read failure.
+ */
+static int qca808x_ptp_gettimex(struct ptp_clock_info *ptp,
+				struct timespec64 *ts,
+				struct ptp_system_timestamp *sts)
 {
+	static const u16 regs[] = {
+		QCA808X_RTC_SEC_HI, QCA808X_RTC_SEC_MID, QCA808X_RTC_SEC_LO,
+		QCA808X_RTC_NSEC_HI, QCA808X_RTC_NSEC_LO,
+	};
 	struct qca808x_ptp_info *clock = container_of(ptp,
 						      struct qca808x_ptp_info,
 						      caps);
 	struct phy_device *phydev = clock->phydev;
+	u32 val[ARRAY_SIZE(regs)];
 	time64_t sec;
 	s64 nsec;
+	int i, ret = 0;
 
 	mutex_lock(&clock->tsreg_lock);
-	sec = phy_read_mmd(phydev, MDIO_MMD_PCS, QCA808X_RTC_SEC_HI);
-	sec <<= 16;
-	sec |= phy_read_mmd(phydev, MDIO_MMD_PCS, QCA808X_RTC_SEC_MID);
-	sec <<= 16;
-	sec |= phy_read_mmd(phydev, MDIO_MMD_PCS, QCA808X_RTC_SEC_LO);
-
-	nsec = phy_read_mmd(phydev, MDIO_MMD_PCS, QCA808X_RTC_NSEC_HI);
-	nsec <<= 16;
-	nsec |= phy_read_mmd(phydev, MDIO_MMD_PCS, QCA808X_RTC_NSEC_LO);
+	phy_lock_mdio_bus(phydev);
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		if (i == 0)
+			ptp_read_system_prets(sts);
+		ret = __phy_read_mmd(phydev, MDIO_MMD_PCS, regs[i]);
+		if (i == 0)
+			ptp_read_system_postts(sts);
+		if (ret < 0)
+			break;
+		val[i] = ret;
+	}
+	phy_unlock_mdio_bus(phydev);
 	mutex_unlock(&clock->tsreg_lock);
 
+	if (ret < 0)
+		return ret;
+
+	sec = ((time64_t)val[0] << 32) | (val[1] << 16) | val[2];
+	nsec = (val[3] << 16) | val[4];
 	set_normalized_timespec64(ts, sec, nsec);
 
 	phydev_dbg(phydev, "[PHC] gettime: sec=%lld nsec=%ld\n",
@@ -945,14 +1043,8 @@ static void qca808x_ptp_extts_report(struct qca808x_ptp_info *clock)
 	struct timespec64 ts;
 
 	qca808x_ppsin_gettime(clock->phydev, &ts);
-	if (clock->pps_enabled) {
-		event.type = PTP_CLOCK_PPSUSR;
-		event.pps_times.ts_real = ts;
-	} else {
-		event.type = PTP_CLOCK_EXTTS;
-		event.timestamp = timespec64_to_ns(&ts);
-	}
-
+	event.type = PTP_CLOCK_EXTTS;
+	event.timestamp = timespec64_to_ns(&ts);
 	event.index = 0;
 	ptp_clock_event(clock->ptp_clock, &event);
 }
@@ -976,6 +1068,89 @@ static void qca808x_ptp_extts_work(struct work_struct *pin_work)
 
 	schedule_delayed_work(&clock->pin_work, QCA808X_PIN_WORK_TIMEOUT);
 	mutex_unlock(&clock->tsreg_lock);
+}
+
+/* Re-arm the PPS work after delay, unless PPS has been disabled meanwhile */
+static void qca808x_ptp_pps_rearm(struct qca808x_ptp_info *clock,
+				  unsigned long delay)
+{
+	mutex_lock(&clock->tsreg_lock);
+	if (clock->pps_enabled)
+		schedule_delayed_work(&clock->pps_work, delay);
+	mutex_unlock(&clock->tsreg_lock);
+}
+
+/**
+ * qca808x_ptp_pps_work() - Deliver PTP_CLK_REQ_PPS events to the PPS subsystem
+ * @work: pps_work of the PHC
+ *
+ * A PPS event carries the system time at which the PHC crossed its second
+ * boundary S.000000000, e.g. phc2sys -d steers the system clock by it. The
+ * PHC has no interrupt for its second boundary, so it is sampled with system
+ * timestamps by qca808x_ptp_gettimex() just after the boundary, and the
+ * system time of the boundary is derived from the sample:
+ *
+ *   ts_real = sys - n, for the PHC sample S.n and the system time sys of it
+ *
+ * The error is the system to PHC rate difference over n, i.e. negligible.
+ *
+ * phc2sys drops a PPS event when it reads the PHC more than 10 ms after the
+ * boundary, which is the jiffy granularity with HZ=100. So the delayed work
+ * only wakes QCA808X_PPS_EARLY_NS before the boundary, and a fine sleep gets
+ * to QCA808X_PPS_LATE_NS after it.
+ *
+ * The PPS_IN pin and QCA808X_PTP_INTR_STATUS are not used, so PPS events run
+ * independently of EXTTS and PEROUT.
+ */
+static void qca808x_ptp_pps_work(struct work_struct *work)
+{
+	struct qca808x_ptp_info *clock = container_of(work,
+					 struct qca808x_ptp_info, pps_work.work);
+	struct ptp_system_timestamp sts;
+	struct ptp_clock_event event;
+	struct timespec64 ts;
+	s64 wait, sys;
+	bool enabled;
+
+	mutex_lock(&clock->tsreg_lock);
+	enabled = clock->pps_enabled;
+	mutex_unlock(&clock->tsreg_lock);
+	if (!enabled)
+		return;
+
+	if (qca808x_ptp_gettimex(&clock->caps, &ts, NULL))
+		goto err;
+
+	wait = NSEC_PER_SEC - ts.tv_nsec + QCA808X_PPS_LATE_NS;
+	if (wait > QCA808X_PPS_EARLY_NS) {
+		qca808x_ptp_pps_rearm(clock,
+				      nsecs_to_jiffies(wait - QCA808X_PPS_EARLY_NS));
+		return;
+	}
+
+	usleep_range(div_s64(wait, NSEC_PER_USEC),
+		     div_s64(wait, NSEC_PER_USEC) + 100);
+
+	if (qca808x_ptp_gettimex(&clock->caps, &ts, &sts))
+		goto err;
+
+	if (ts.tv_sec != clock->pps_last_sec &&
+	    ts.tv_nsec < QCA808X_PPS_MAX_NS) {
+		sys = (timespec64_to_ns(&sts.pre_ts) +
+		       timespec64_to_ns(&sts.post_ts)) >> 1;
+		memset(&event, 0, sizeof(event));
+		event.type = PTP_CLOCK_PPSUSR;
+		event.pps_times.ts_real = ns_to_timespec64(sys - ts.tv_nsec);
+		ptp_clock_event(clock->ptp_clock, &event);
+		clock->pps_last_sec = ts.tv_sec;
+	}
+
+	wait = NSEC_PER_SEC - ts.tv_nsec - QCA808X_PPS_EARLY_NS;
+	qca808x_ptp_pps_rearm(clock, nsecs_to_jiffies(max_t(s64, wait, 0)));
+	return;
+
+err:
+	qca808x_ptp_pps_rearm(clock, QCA808X_PIN_WORK_TIMEOUT);
 }
 
 /* PPS_OUT of several PHYs may be wired together, so a PPS_OUT pin is only
@@ -1217,7 +1392,8 @@ static int qca808x_ptp_enable_set(struct phy_device *phydev, bool en, bool one_s
  */
 static bool qca808x_ptp_clock_domain_wanted(struct qca808x_ptp_info *clock)
 {
-	return clock->hwts_active || clock->pin_active || clock->perout_active;
+	return clock->hwts_active || clock->pin_active || clock->perout_active ||
+	       clock->pps_enabled;
 }
 
 static int qca808x_ptp_clock_domain_set(struct qca808x_ptp_info *clock, bool en)
@@ -1237,15 +1413,14 @@ static int qca808x_ptp_clock_domain_set(struct qca808x_ptp_info *clock, bool en)
 	return err;
 }
 
-/* PPS_IN is used for a single purpose at a time: EXTTS, or PPS when pps is set.
+/* Enable or disable EXTTS on the PPS_IN pin.
  *
  * Called with tsreg_lock held, which qca808x_ptp_extts_work() also takes, so
  * this must never wait for the work to finish (no cancel_delayed_work_sync()).
  * Stopping relies on the work re-checking pin_active under tsreg_lock and not
  * re-arming itself once it is false.
  */
-static int qca808x_ptp_ppsin_request(struct qca808x_ptp_info *clock,
-				     bool on, bool pps)
+static int qca808x_ptp_ppsin_request(struct qca808x_ptp_info *clock, bool on)
 {
 	int err;
 
@@ -1270,7 +1445,6 @@ static int qca808x_ptp_ppsin_request(struct qca808x_ptp_info *clock,
 	}
 
 	clock->pin_active = on;
-	clock->pps_enabled = on && pps;
 
 	if (on)
 		mod_delayed_work(system_wq, &clock->pin_work, 0);
@@ -1363,7 +1537,7 @@ static int qca808x_ptp_enable(struct ptp_clock_info *ptp,
 
 	switch (rq->type) {
 	case PTP_CLK_REQ_EXTTS:
-		err = qca808x_ptp_ppsin_request(clock, !!on, false);
+		err = qca808x_ptp_ppsin_request(clock, !!on);
 		break;
 	case PTP_CLK_REQ_PEROUT:
 		err = on ? qca808x_ptp_wait_pps_edge(clock) : 0;
@@ -1373,7 +1547,15 @@ static int qca808x_ptp_enable(struct ptp_clock_info *ptp,
 			clock->perout_active = !!on;
 		break;
 	case PTP_CLK_REQ_PPS:
-		err = qca808x_ptp_ppsin_request(clock, !!on, true);
+		/* Never wait for pps_work here, it takes tsreg_lock */
+		clock->pps_enabled = !!on;
+		if (on) {
+			clock->pps_last_sec = 0;
+			mod_delayed_work(system_wq, &clock->pps_work, 0);
+		} else {
+			cancel_delayed_work(&clock->pps_work);
+		}
+		err = 0;
 		break;
 	default:
 		err = -EOPNOTSUPP;
@@ -1410,6 +1592,84 @@ static int qca808x_ptp_verify(struct ptp_clock_info *ptp, unsigned int pin,
 
 	return 0;
 }
+
+/* Print one PPS GPIO of the PHY TLMM as "<key>=<pin> func=<f> oe=<0|1>", or
+ * "<key>=none" when the PHY has no muxed PPS pin (pin < 0).
+ */
+static int qca808x_pps_gpio_emit(struct phy_device *phydev, char *buf, int len,
+				 const char *key, int pin)
+{
+	bool qce1204 = phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
+				      QCE1204_PHY_ID, 0x00ffffff);
+	u32 val;
+
+	if (pin < 0)
+		return sysfs_emit_at(buf, len, "%s=none\n", key);
+
+	if (qce1204)
+		val = qce1204_soc_read(phydev, QCE1204_TO_TLMM_CFG_REG(pin));
+	else
+		val = qca81xx_soc_read(phydev, TO_TLMM_CFG_REG(pin));
+
+	/* A failed indirect register read returns all-1s */
+	if (val == 0xffffffff)
+		return sysfs_emit_at(buf, len, "%s=%d func=err oe=err\n", key, pin);
+
+	/* QCE1204 and QCA81XX TLMM share the FUNC[5:2] and OE[9] layout */
+	return sysfs_emit_at(buf, len, "%s=%d func=%lu oe=%d\n", key, pin,
+			     FIELD_GET(TLMM_FUNC_MASK, val),
+			     !!(val & TLMM_GPIO_OE));
+}
+
+/* Read-only PPS state of the PHC, as the PTP
+ * class only exposes write-only enable attributes:
+ *   pps_in=on|off         PPS_IN capture (EXTTS)
+ *   pps_out=on|off        PPS_OUT (PEROUT)
+ *   pps=on|off            PPS events to the PPS subsystem (PTP_CLK_REQ_PPS)
+ *   pps_in_gpio=...       PHY TLMM PPS_IN pin mux, see qca808x_pps_gpio_emit()
+ *   pps_out_gpio=...      PHY TLMM PPS_OUT pin mux
+ * The pins are only muxed by qca81xx_ptp_ppsin/ppsout_pin_config() on QCE1204
+ * and QCA8111, the PPS pins of other PHYs are reported as "none".
+ */
+static ssize_t pps_state_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct phy_device *phydev = to_phy_device(dev);
+	struct qca808x_ptp_info *clock;
+	bool pin_active, pps_enabled, perout_active;
+	int pin_in = -1, pin_out = -1;
+	int len;
+
+	if (!phydev->mii_ts)
+		return -ENODEV;
+
+	clock = container_of(phydev->mii_ts, struct qca808x_ptp_info, mii_ts);
+
+	mutex_lock(&clock->tsreg_lock);
+	pin_active = clock->pin_active;
+	pps_enabled = clock->pps_enabled;
+	perout_active = clock->perout_active;
+	mutex_unlock(&clock->tsreg_lock);
+
+	if (phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
+			   QCE1204_PHY_ID, 0x00ffffff)) {
+		pin_in = QCE1204_GPIO_PPS_IN;
+		pin_out = QCE1204_GPIO_P0_PPS_OUT + (phydev->mdio.addr & 0x3);
+	} else if (phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
+				  QCA8111_PHY_ID, 0x00ffffff)) {
+		pin_in = GPIO5_PPS_IN;
+		pin_out = GPIO10_PPS_OUT;
+	}
+
+	len = sysfs_emit(buf, "pps_in=%s\n", pin_active ? "on" : "off");
+	len += sysfs_emit_at(buf, len, "pps_out=%s\n", perout_active ? "on" : "off");
+	len += sysfs_emit_at(buf, len, "pps=%s\n", pps_enabled ? "on" : "off");
+	len += qca808x_pps_gpio_emit(phydev, buf, len, "pps_in_gpio", pin_in);
+	len += qca808x_pps_gpio_emit(phydev, buf, len, "pps_out_gpio", pin_out);
+
+	return len;
+}
+static DEVICE_ATTR_RO(pps_state);
 
 /* For a 10 M link speed, the AFE_ADC does not provide a clock output.
  * Select AFE_PLL as the clock source when operating at 10 M link speed.
@@ -1813,12 +2073,16 @@ static long qca808x_ptp_do_aux_work(struct ptp_clock_info *ptp)
 	struct qca808x_ptp_info *ptp_info = container_of(ptp,
 							 struct qca808x_ptp_info,
 							 caps);
-	bool reschedule = false;
+	bool reschedule;
 
-	rx_timestamp_work(ptp_info);
+	/* TX first: ptp4l waits for the TX timestamp with a timeout. */
 	reschedule = tx_timestamp_work(ptp_info);
+	rx_timestamp_work(ptp_info);
 
-	return reschedule ? 1 : -1;
+	/* Re-run immediately while TX timestamps are pending, a delay of one
+	 * jiffy is 10 ms at HZ=100 which exceeds the ptp4l default timeout.
+	 */
+	return reschedule ? 0 : -1;
 }
 
 static int qca808x_ptp_register(struct qca808x_ptp_info *ptp_info)
@@ -1833,7 +2097,7 @@ static int qca808x_ptp_register(struct qca808x_ptp_info *ptp_info)
 		.n_per_out	= 1,
 		.pps		= 1,
 		.verify		= qca808x_ptp_verify,
-		.gettime64	= qca808x_ptp_gettime,
+		.gettimex64	= qca808x_ptp_gettimex,
 		.settime64	= qca808x_ptp_settime,
 		.adjfine	= qca808x_ptp_adjfine,
 		.adjtime	= qca808x_ptp_adjtime,
@@ -1914,16 +2178,22 @@ int qca808x_ptp_probe(struct phy_device *phydev)
 	skb_queue_head_init(&ptp_info->rx_queue);
 	mutex_init(&ptp_info->tsreg_lock);
 	INIT_DELAYED_WORK(&ptp_info->pin_work, qca808x_ptp_extts_work);
+	INIT_DELAYED_WORK(&ptp_info->pps_work, qca808x_ptp_pps_work);
 
 	mutex_lock(&qca8xxx_phcs_lock);
 	list_add_tail(&ptp_info->list, &qca8xxx_phcs);
 	mutex_unlock(&qca8xxx_phcs_lock);
 
 	ret = qca808x_ptp_register(ptp_info);
-	if (ret)
+	if (ret) {
 		phydev_err(phydev, "PHC register failed\n");
+		return ret;
+	}
 
-	return ret;
+	if (device_create_file(&phydev->mdio.dev, &dev_attr_pps_state))
+		phydev_warn(phydev, "failed to create pps_state sysfs file\n");
+
+	return 0;
 }
 
 void qca808x_ptp_remove(struct phy_device *phydev)
@@ -1932,10 +2202,15 @@ void qca808x_ptp_remove(struct phy_device *phydev)
 							 struct qca808x_ptp_info,
 							 mii_ts);
 
+	/* Before anything is torn down, pps_state_show() uses ptp_info */
+	device_remove_file(&phydev->mdio.dev, &dev_attr_pps_state);
+
 	mutex_lock(&ptp_info->tsreg_lock);
 	ptp_info->pin_active = false;
+	ptp_info->pps_enabled = false;
 	mutex_unlock(&ptp_info->tsreg_lock);
 	cancel_delayed_work_sync(&ptp_info->pin_work);
+	cancel_delayed_work_sync(&ptp_info->pps_work);
 
 	if (ptp_info->ptp_clock)
 		ptp_clock_unregister(ptp_info->ptp_clock);

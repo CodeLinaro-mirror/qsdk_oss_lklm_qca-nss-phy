@@ -316,6 +316,7 @@ u32 qce1204_soc_read(struct phy_device *phydev, u32 reg)
 
 	return val;
 }
+EXPORT_SYMBOL_GPL(qce1204_soc_read);
 
 int qce1204_soc_modify(struct phy_device *phydev, u32 reg,
 	u32 mask, u32 set)
