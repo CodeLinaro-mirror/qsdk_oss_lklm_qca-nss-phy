@@ -1574,6 +1574,47 @@ static int nss_phy_c45_pma_monitor_set(struct nss_phy_device *nss_phydev, bool e
 	return 0;
 }
 
+/*
+ * nss_phy_c45_common_mse_eee_blocked()
+ *
+ * MSE is accumulated over a sampling window.  With EEE advertised for the
+ * linked speed the PHY enters LPI between packets, and the idle periods are
+ * mixed into the accumulator, so neither the MSE nor the SNR margin derived
+ * from it is meaningful.  Warns and returns true when the caller must skip
+ * the measurement.
+ *
+ * Covers the 2.5G/5G/10G speeds this layer measures; 100M/1G links are
+ * handled by nss_phy_common_mse_get(), which runs its own check.
+ */
+bool nss_phy_c45_common_mse_eee_blocked(struct nss_phy_device *nss_phydev,
+	u32 speed, u32 eee_adv)
+{
+	u32 speed_bit;
+
+	switch (speed) {
+	case NSS_PHY_SPEED_2500:
+		speed_bit = EEE_2500BASE_T;
+		break;
+	case NSS_PHY_SPEED_5000:
+		speed_bit = EEE_5000BASE_T;
+		break;
+	case NSS_PHY_SPEED_10000:
+		speed_bit = EEE_10000BASE_T;
+		break;
+	default:
+		return false;
+	}
+
+	if (!(eee_adv & speed_bit))
+		return false;
+
+	nss_phy_warn(nss_phydev,
+		"MSE read skipped: EEE is advertised at %u Mbps (eee_adv 0x%x), disable EEE first\n",
+		speed, eee_adv);
+
+	return true;
+}
+
 int nss_phy_c45_common_mse_get(struct nss_phy_device *nss_phydev,
 	struct nss_phy_mse *mse)
 {
@@ -1589,7 +1630,7 @@ int nss_phy_c45_common_mse_get(struct nss_phy_device *nss_phydev,
 		NSS_PHY_MMD3_MSE_2_5G_5G_10G_CH0, NSS_PHY_MMD3_MSE_2_5G_5G_10G_CH1,
 		NSS_PHY_MMD3_MSE_2_5G_5G_10G_CH2, NSS_PHY_MMD3_MSE_2_5G_5G_10G_CH3,
 	};
-	u32 speed;
+	u32 speed, eee_adv = 0;
 	int val, ret, i;
 
 	if (!mse)
@@ -1605,6 +1646,13 @@ int nss_phy_c45_common_mse_get(struct nss_phy_device *nss_phydev,
 	if (speed != NSS_PHY_SPEED_2500 && speed != NSS_PHY_SPEED_5000 &&
 		speed != NSS_PHY_SPEED_10000)
 		return -NSS_PHY_EOPNOTSUPP;
+
+	ret = nss_phy_c45_common_eee_adv_get(nss_phydev, &eee_adv);
+	if (ret < 0)
+		return ret;
+
+	if (nss_phy_c45_common_mse_eee_blocked(nss_phydev, speed, eee_adv))
+		return -NSS_PHY_EBUSY;
 
 	mutex_lock(&nss_phydev->mse_lock);
 
