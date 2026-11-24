@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2018, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * SPDX-License-Identifier: ISC
  *
  * Permission to use, copy, modify, and/or distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
@@ -146,6 +147,15 @@ nss_ptp_seqid_get(struct nss_phy_device *nss_phydev,
 		case PTP_TS_TX0:
 			reg = PTP_TX_SEQID_REG_ADDRESS;
 			break;
+		case PTP_TS_TX1:
+			reg = PTP_TX_SEQID_PRE_REG_ADDRESS;
+			break;
+		case PTP_TS_TX2:
+			reg = PTP_TX_SEQID_PRE2_REG_ADDRESS;
+			break;
+		case PTP_TS_TX3:
+			reg = PTP_TX_SEQID_PRE3_REG_ADDRESS;
+			break;
 		default:
 			return -EINVAL;
 	}
@@ -176,6 +186,15 @@ nss_ptp_seqid_set(struct nss_phy_device *nss_phydev,
 			break;
 		case PTP_TS_TX0:
 			reg = PTP_TX_SEQID_REG_ADDRESS;
+			break;
+		case PTP_TS_TX1:
+			reg = PTP_TX_SEQID_PRE_REG_ADDRESS;
+			break;
+		case PTP_TS_TX2:
+			reg = PTP_TX_SEQID_PRE2_REG_ADDRESS;
+			break;
+		case PTP_TS_TX3:
+			reg = PTP_TX_SEQID_PRE3_REG_ADDRESS;
 			break;
 		default:
 			return -EINVAL;
@@ -210,6 +229,15 @@ nss_ptp_portid_get(struct nss_phy_device *nss_phydev,
 			break;
 		case PTP_TS_TX0:
 			reg = PTP_TX_PORTID0_REG_ADDRESS;
+			break;
+		case PTP_TS_TX1:
+			reg = PTP_TX_PORTID0_PRE_REG_ADDRESS;
+			break;
+		case PTP_TS_TX2:
+			reg = PTP_TX_PORTID0_PRE2_REG_ADDRESS;
+			break;
+		case PTP_TS_TX3:
+			reg = PTP_TX_PORTID0_PRE3_REG_ADDRESS;
 			break;
 		default:
 			return -EINVAL;
@@ -264,6 +292,15 @@ nss_ptp_portid_set(struct nss_phy_device *nss_phydev,
 			break;
 		case PTP_TS_TX0:
 			reg = PTP_TX_PORTID0_REG_ADDRESS;
+			break;
+		case PTP_TS_TX1:
+			reg = PTP_TX_PORTID0_PRE_REG_ADDRESS;
+			break;
+		case PTP_TS_TX2:
+			reg = PTP_TX_PORTID0_PRE2_REG_ADDRESS;
+			break;
+		case PTP_TS_TX3:
+			reg = PTP_TX_PORTID0_PRE3_REG_ADDRESS;
 			break;
 		default:
 			return -EINVAL;
@@ -339,6 +376,15 @@ nss_ptp_ts_get(struct nss_phy_device *nss_phydev,
 		case PTP_TS_TX0:
 			reg = PTP_TX_TS0_REG_ADDRESS;
 			break;
+		case PTP_TS_TX1:
+			reg = PTP_TX_TS0_PRE_REG_ADDRESS;
+			break;
+		case PTP_TS_TX2:
+			reg = PTP_TX_TS0_PRE2_REG_ADDRESS;
+			break;
+		case PTP_TS_TX3:
+			reg = PTP_TX_TS0_PRE3_REG_ADDRESS;
+			break;
 		default:
 			return -EINVAL;
 	}
@@ -403,6 +449,15 @@ nss_ptp_ts_set(struct nss_phy_device *nss_phydev,
 			break;
 		case PTP_TS_TX0:
 			reg = PTP_TX_TS0_REG_ADDRESS;
+			break;
+		case PTP_TS_TX1:
+			reg = PTP_TX_TS0_PRE_REG_ADDRESS;
+			break;
+		case PTP_TS_TX2:
+			reg = PTP_TX_TS0_PRE2_REG_ADDRESS;
+			break;
+		case PTP_TS_TX3:
+			reg = PTP_TX_TS0_PRE3_REG_ADDRESS;
 			break;
 		default:
 			return -EINVAL;
@@ -478,6 +533,15 @@ nss_ptp_msg_type_get(struct nss_phy_device *nss_phydev,
 		case PTP_TS_TX0:
 			reg = PTP_TX_TS0_REG_ADDRESS;
 			break;
+		case PTP_TS_TX1:
+			reg = PTP_TX_TS0_PRE_REG_ADDRESS;
+			break;
+		case PTP_TS_TX2:
+			reg = PTP_TX_TS0_PRE2_REG_ADDRESS;
+			break;
+		case PTP_TS_TX3:
+			reg = PTP_TX_TS0_PRE3_REG_ADDRESS;
+			break;
 		default:
 			return -EINVAL;
 	}
@@ -514,6 +578,15 @@ nss_ptp_msg_type_set(struct nss_phy_device *nss_phydev,
 			break;
 		case PTP_TS_TX0:
 			reg = PTP_TX_TS0_REG_ADDRESS;
+			break;
+		case PTP_TS_TX1:
+			reg = PTP_TX_TS0_PRE_REG_ADDRESS;
+			break;
+		case PTP_TS_TX2:
+			reg = PTP_TX_TS0_PRE2_REG_ADDRESS;
+			break;
+		case PTP_TS_TX3:
+			reg = PTP_TX_TS0_PRE3_REG_ADDRESS;
 			break;
 		default:
 			return -EINVAL;

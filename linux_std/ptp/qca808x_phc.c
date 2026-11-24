@@ -124,18 +124,27 @@
 #define QCA808X_RTC_RX_SEQID_2			0x851a
 #define QCA808X_RTC_RX_SEQID_3			0x8534
 #define QCA808X_RTC_TX_SEQID_0			0x8020
+#define QCA808X_RTC_TX_SEQID_1			0x8430
+#define QCA808X_RTC_TX_SEQID_2			0x8441
+#define QCA808X_RTC_TX_SEQID_3			0x8452
 
 #define QCA808X_RTC_RX_PORTID_0			0x8014
 #define QCA808X_RTC_RX_PORTID_1			0x8501
 #define QCA808X_RTC_RX_PORTID_2			0x851b
 #define QCA808X_RTC_RX_PORTID_3			0x8535
 #define QCA808X_RTC_TX_PORTID_0			0x8021
+#define QCA808X_RTC_TX_PORTID_1			0x8431
+#define QCA808X_RTC_TX_PORTID_2			0x8442
+#define QCA808X_RTC_TX_PORTID_3			0x8453
 
 #define QCA808X_RTC_RX_TIMESTAMP_0		0x8019
 #define QCA808X_RTC_RX_TIMESTAMP_1		0x8506
 #define QCA808X_RTC_RX_TIMESTAMP_2		0x8520
 #define QCA808X_RTC_RX_TIMESTAMP_3		0x853a
 #define QCA808X_RTC_TX_TIMESTAMP_0		0x8026
+#define QCA808X_RTC_TX_TIMESTAMP_1		0x8436
+#define QCA808X_RTC_TX_TIMESTAMP_2		0x8447
+#define QCA808X_RTC_TX_TIMESTAMP_3		0x8458
 #define QCA808X_RTC_RX_FRAC_NSEC_HI		GENMASK(11, 0)
 #define QCA808X_RTC_RX_MSG_TYPE			GENMASK(15, 12)
 #define QCA808X_RTC_RX_FRAC_NSEC_LO		GENMASK(7, 0)
@@ -212,6 +221,8 @@
 #define QCA808X_TX_TS_TIMEOUT_MS		200
 /* Time budget (us) of one TX timestamp ready polling pass */
 #define QCA808X_TX_TS_POLL_US			2000
+/* Maximum number of TX timestamp slots (QEP11XXX: current + 3 previous) */
+#define QCA808X_TX_TS_SLOT_MAX			4
 /* Timestamp registers holding sec, nsec and msg_type (without frac nsec) */
 #define QCA808X_TS_REGS_NO_FSEC			6
 #define QCA808X_TS_REGS_ALL			7
@@ -262,6 +273,9 @@ enum {
 	PTP_TS_RX2,
 	PTP_TS_RX3,
 	PTP_TS_TX0,
+	PTP_TS_TX1,	/* QEP11XXX: HW register name TX_..._PRE */
+	PTP_TS_TX2,	/* QEP11XXX: HW register name TX_..._PRE2 */
+	PTP_TS_TX3,	/* QEP11XXX: HW register name TX_..._PRE3 */
 };
 
 enum {
@@ -404,6 +418,15 @@ static int __qca808x_ptp_seqid_get(struct phy_device *phydev, int ts_type,
 		case PTP_TS_TX0:
 			reg = QCA808X_RTC_TX_SEQID_0;
 			break;
+		case PTP_TS_TX1:
+			reg = QCA808X_RTC_TX_SEQID_1;
+			break;
+		case PTP_TS_TX2:
+			reg = QCA808X_RTC_TX_SEQID_2;
+			break;
+		case PTP_TS_TX3:
+			reg = QCA808X_RTC_TX_SEQID_3;
+			break;
 		default:
 			return -EINVAL;
 	}
@@ -440,6 +463,15 @@ static int __qca808x_ptp_portid_get(struct phy_device *phydev, int ts_type,
 		break;
 	case PTP_TS_TX0:
 		reg = QCA808X_RTC_TX_PORTID_0;
+		break;
+	case PTP_TS_TX1:
+		reg = QCA808X_RTC_TX_PORTID_1;
+		break;
+	case PTP_TS_TX2:
+		reg = QCA808X_RTC_TX_PORTID_2;
+		break;
+	case PTP_TS_TX3:
+		reg = QCA808X_RTC_TX_PORTID_3;
 		break;
 	default:
 		return -EINVAL;
@@ -494,6 +526,15 @@ static int __qca808x_ptp_msgtype_timestamp_get(struct phy_device *phydev, int ts
 			break;
 		case PTP_TS_TX0:
 			reg = QCA808X_RTC_TX_TIMESTAMP_0;
+			break;
+		case PTP_TS_TX1:
+			reg = QCA808X_RTC_TX_TIMESTAMP_1;
+			break;
+		case PTP_TS_TX2:
+			reg = QCA808X_RTC_TX_TIMESTAMP_2;
+			break;
+		case PTP_TS_TX3:
+			reg = QCA808X_RTC_TX_TIMESTAMP_3;
 			break;
 		default:
 			return -EINVAL;
@@ -568,24 +609,24 @@ static bool qca808x_match_hwts(struct ptp_header *header, int type,
 	       be16_to_cpu(header->source_port_identity.port_number) == hwts->port_number;
 }
 
-/* Read the TX timestamp with the minimum number of MDIO accesses.
+/* Read one TX timestamp slot with the minimum number of MDIO accesses.
  *
- * Only one TX timestamp slot exists and it always records the local port, so
- * the port identity is not read, and the unused fractional nanosecond
- * register is skipped. This keeps the time between the packet egress and
- * the TX timestamp delivery to the socket as short as possible.
+ * The TX timestamp slots always record the local port, so the port identity
+ * is not read, and the unused fractional nanosecond register is skipped. This
+ * keeps the time between the packet egress and the TX timestamp delivery to
+ * the socket as short as possible.
  */
-static int __qca808x_read_tx_hwts(struct phy_device *phydev,
+static int __qca808x_read_tx_hwts(struct phy_device *phydev, int ts_type,
 				  struct qca808x_hwts *hwts)
 {
 	int ret;
 
-	ret = __qca808x_ptp_msgtype_timestamp_get(phydev, PTP_TS_TX0,
+	ret = __qca808x_ptp_msgtype_timestamp_get(phydev, ts_type,
 						  QCA808X_TS_REGS_NO_FSEC, hwts);
 	if (ret)
 		return ret;
 
-	return __qca808x_ptp_seqid_get(phydev, PTP_TS_TX0, &hwts->seq_id);
+	return __qca808x_ptp_seqid_get(phydev, ts_type, &hwts->seq_id);
 }
 
 static bool qca808x_match_tx_hwts(struct ptp_header *header, int type,
@@ -593,6 +634,42 @@ static bool qca808x_match_tx_hwts(struct ptp_header *header, int type,
 {
 	return be16_to_cpu(header->sequence_id) == hwts->seq_id &&
 	       ptp_get_msgtype(header, type) == hwts->msg_type;
+}
+
+/* Number of TX timestamp slots of the PHY.
+ *
+ * QEP11XXX latches up to 4 TX timestamps, the current capture (TX0) plus the
+ * 3 previous captures (TX1-TX3, HW register name *_PRE, *_PRE2, *_PRE3), so
+ * the timestamps of back-to-back PTP event messages are not overwritten
+ * before they are read. The other PHYs only have the TX0 slot.
+ */
+static int qca808x_tx_ts_slot_count(struct phy_device *phydev)
+{
+	if (phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
+			   QEP11XXX_PHY_ID, 0x00ffffff))
+		return QCA808X_TX_TS_SLOT_MAX;
+
+	return 1;
+}
+
+/* Return the index of the first slot in hwts[0..nslots) that is not set in
+ * the used bitmap and matches the TX PTP skb, or -1 if there is none.
+ */
+static int qca808x_find_tx_hwts(struct sk_buff *skb, struct qca808x_hwts *hwts,
+				int nslots, unsigned long used)
+{
+	struct qca808x_ptp_cb *ptp_cb = (struct qca808x_ptp_cb *)skb->cb;
+	int i;
+
+	for (i = 0; i < nslots; i++) {
+		if (test_bit(i, &used))
+			continue;
+
+		if (qca808x_match_tx_hwts(ptp_cb->header, ptp_cb->ptp_type, &hwts[i]))
+			return i;
+	}
+
+	return -1;
 }
 
 /**
@@ -659,22 +736,32 @@ static int qca808x_ptp_tx_ts_ready(struct phy_device *phydev)
  *  3. If not ready, return true so that do_aux_work re-runs immediately.
  *     Waiting for the next jiffy (10 ms at HZ=100) alone exceeds the ptp4l
  *     timeout.
- *  4. If ready, walk the queue to find the SKB matching the timestamp,
- *     dropping any stale entries whose timestamps were overwritten by a
- *     newer packet.
+ *  4. If ready, match the queued SKBs against the TX timestamp slots read
+ *     (see qca808x_tx_ts_slot_count()). Every SKB that matches a slot gets
+ *     its timestamp. The SKBs are transmitted in queue order, so the SKBs
+ *     queued before the last matched one that match no slot are stale (their
+ *     timestamps were overwritten by newer packets) and are dropped. The SKBs
+ *     after the last matched one may not be transmitted yet, so they are kept
+ *     for the next timestamp or for the timeout of step 1.
  *  5. Return true if more SKBs remain, so the next timestamp is collected.
  */
 static bool tx_timestamp_work(struct qca808x_ptp_info *ptp_info)
 {
-	struct skb_shared_hwtstamps shhwtstamps;
-	struct qca808x_hwts hwts = {};
-	struct qca808x_ptp_cb *ptp_cb;
-	struct timespec64 ts;
+	struct qca808x_hwts hwts[QCA808X_TX_TS_SLOT_MAX] = {};
+	struct sk_buff *matched_skb[QCA808X_TX_TS_SLOT_MAX];
+	int matched_slot[QCA808X_TX_TS_SLOT_MAX];
 	struct phy_device *phydev = ptp_info->phydev;
-	struct sk_buff *skb;
+	struct skb_shared_hwtstamps shhwtstamps;
+	struct sk_buff *skb, *tmp, *last = NULL;
+	struct qca808x_ptp_cb *ptp_cb;
+	struct sk_buff_head stale;
+	int i, nslots, nread = 0;
+	int nmatched = 0;
+	unsigned long used = 0;
+	unsigned long flags;
+	struct timespec64 ts;
 	bool ts_ready = false;
 	ktime_t deadline;
-	int ret = 0;
 
 	memset(&shhwtstamps, 0, sizeof(shhwtstamps));
 
@@ -695,12 +782,18 @@ static bool tx_timestamp_work(struct qca808x_ptp_info *ptp_info)
 	if (skb_queue_empty(&ptp_info->tx_queue))
 		return false;
 
+	/* Only read as many slots as SKBs are waiting, so that the common case
+	 * of one pending SKB costs the TX0 slot read only.
+	 */
+	nslots = min_t(int, qca808x_tx_ts_slot_count(phydev),
+		       skb_queue_len(&ptp_info->tx_queue));
+
 	/* Step 2: Poll for the TX timestamp interrupt bit (read-to-clear).
 	 * Break as soon as the bit is set; do NOT re-read the register after
 	 * it has been cleared.
 	 *
-	 * Step 3: Once the bit is set, read the timestamp in the same bus lock
-	 * section.
+	 * Step 3: Once the bit is set, read the timestamp slots in the same
+	 * bus lock section. Stop at the first slot that fails to be read.
 	 *
 	 * For AHB-based PHYs (IPQ52XX_PHY), the register access is fast, so
 	 * insert a 10 us delay per iteration to avoid hammering the register.
@@ -709,8 +802,13 @@ static bool tx_timestamp_work(struct qca808x_ptp_info *ptp_info)
 	do {
 		phy_lock_mdio_bus(phydev);
 		ts_ready = __qca808x_ptp_tx_ts_ready(phydev);
-		if (ts_ready)
-			ret = __qca808x_read_tx_hwts(phydev, &hwts);
+		if (ts_ready) {
+			for (nread = 0; nread < nslots; nread++) {
+				if (__qca808x_read_tx_hwts(phydev, PTP_TS_TX0 + nread,
+							   &hwts[nread]))
+					break;
+			}
+		}
 		phy_unlock_mdio_bus(phydev);
 
 		if (ts_ready)
@@ -724,25 +822,51 @@ static bool tx_timestamp_work(struct qca808x_ptp_info *ptp_info)
 	if (!ts_ready)
 		return true;	/* Not ready yet, re-run the work immediately */
 
-	if (ret)
+	if (!nread)
 		return !skb_queue_empty(&ptp_info->tx_queue);
 
-	/* Step 4: Walk the queue.  Drop stale SKBs (their timestamp was
-	 * overwritten by a newer packet) until we find the matching one.
+	/* Step 4: Find the last queued SKB that matches a slot, then unlink
+	 * the SKBs up to it: the matched ones get their timestamps, the
+	 * others are stale. A slot is consumed by one SKB only.
 	 */
-	while ((skb = skb_dequeue(&ptp_info->tx_queue))) {
-		ptp_cb = (struct qca808x_ptp_cb *)skb->cb;
+	__skb_queue_head_init(&stale);
+	spin_lock_irqsave(&ptp_info->tx_queue.lock, flags);
+	skb_queue_walk(&ptp_info->tx_queue, skb) {
+		if (qca808x_find_tx_hwts(skb, hwts, nread, 0) >= 0)
+			last = skb;
+	}
 
-		if (qca808x_match_tx_hwts(ptp_cb->header, ptp_cb->ptp_type, &hwts)) {
-			ts.tv_sec  = hwts.sec;
-			ts.tv_nsec = hwts.nsec;
-			shhwtstamps.hwtstamp = ns_to_ktime(timespec64_to_ns(&ts));
-			skb_complete_tx_timestamp(skb, &shhwtstamps);
-			break;
+	if (last) {
+		skb_queue_walk_safe(&ptp_info->tx_queue, skb, tmp) {
+			i = qca808x_find_tx_hwts(skb, hwts, nread, used);
+			__skb_unlink(skb, &ptp_info->tx_queue);
+			if (i >= 0) {
+				set_bit(i, &used);
+				matched_skb[nmatched] = skb;
+				matched_slot[nmatched] = i;
+				nmatched++;
+			} else {
+				__skb_queue_tail(&stale, skb);
+			}
+
+			if (skb == last)
+				break;
 		}
+	}
+	spin_unlock_irqrestore(&ptp_info->tx_queue.lock, flags);
 
-		/* Stale: this SKB's timestamp was overwritten by a newer packet. */
-		phydev_warn(ptp_info->phydev,
+	/* Deliver the timestamps in the TX order. */
+	for (i = 0; i < nmatched; i++) {
+		ts.tv_sec  = hwts[matched_slot[i]].sec;
+		ts.tv_nsec = hwts[matched_slot[i]].nsec;
+		shhwtstamps.hwtstamp = ns_to_ktime(timespec64_to_ns(&ts));
+		skb_complete_tx_timestamp(matched_skb[i], &shhwtstamps);
+	}
+
+	/* Stale: the timestamp of the SKB was overwritten by a newer packet. */
+	while ((skb = __skb_dequeue(&stale))) {
+		ptp_cb = (struct qca808x_ptp_cb *)skb->cb;
+		phydev_warn(phydev,
 			    "TX timestamp stale: seq_id=%d msg_type=%d\n",
 			    be16_to_cpu(ptp_cb->header->sequence_id),
 			    ptp_get_msgtype(ptp_cb->header, ptp_cb->ptp_type));

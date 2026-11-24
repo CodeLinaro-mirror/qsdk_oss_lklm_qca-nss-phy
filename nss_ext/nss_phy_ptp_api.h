@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2018, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022, 2024, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * SPDX-License-Identifier: ISC
  *
  * Permission to use, copy, modify, and/or distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
@@ -29,6 +30,9 @@ typedef enum {
 	PTP_TS_RX2,
 	PTP_TS_RX3,
 	PTP_TS_TX0,
+	PTP_TS_TX1,	/* QEP11XXX: HW register name TX_..._PRE */
+	PTP_TS_TX2,	/* QEP11XXX: HW register name TX_..._PRE2 */
+	PTP_TS_TX3,	/* QEP11XXX: HW register name TX_..._PRE3 */
 } ptp_ts_type_t;
 
 int
