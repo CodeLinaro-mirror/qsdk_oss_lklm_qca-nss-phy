@@ -128,6 +128,7 @@ struct nss_phy_device {
 #define NSS_PHY_ENOSPC		ENOSPC
 #define NSS_PHY_ETIMEOUT		ETIMEDOUT
 #define NSS_PHY_ENOLINK		ENOLINK
+#define NSS_PHY_EBUSY		EBUSY
 
 #define NSS_PHY_INTERFACE_MODE_RGMII_AMDET		12
 #define nss_phy_interface_t phy_interface_t
