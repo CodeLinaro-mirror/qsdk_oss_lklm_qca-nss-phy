@@ -35,6 +35,7 @@
 #define QCA8111_PHY_ID				0x004dd1c0
 #define QCE1204_PHY_ID				0x004dd190
 #define IPQ52XX_PHY_ID				0x004dd120
+#define QEP11XXX_PHY_ID				0x004dd110
 
 #define QCA808X_DEBUG_ADDR			0x1d
 #define QCA808X_DEBUG_DATA			0x1e
@@ -287,6 +288,7 @@ static const char *qca_phy_driver_ptp_supported_names[] = {
 	"Qualcomm QCA81xx",
 	"Qualcomm QCE1204",
 	"Qualcomm IPQ52XX internal PHY",
+	"Qualcomm QEP11XXX",
 };
 
 static int __qca808x_debug_reg_read(struct phy_device *phydev, u16 reg)
@@ -602,7 +604,7 @@ static bool qca808x_match_tx_hwts(struct ptp_header *header, int type,
  *
  * The register access method differs by PHY family:
  *   QCA8081, QCA8084: MII clause 22 direct register (phy_read)
- *   QCA8111, QCE1204: MMD 0x1f (MDIO_MMD_VEND2) clause 45 (phy_read_mmd)
+ *   QCA8111, QCE1204, QEP11XXX: MMD 0x1f (MDIO_MMD_VEND2) clause 45 (phy_read_mmd)
  *
  * The caller must hold the MDIO bus lock.
  *
@@ -617,7 +619,7 @@ static int __qca808x_ptp_tx_ts_ready(struct phy_device *phydev)
 		/* QCA8081/QCA8084: MII clause 22 direct register access */
 		status = __phy_read(phydev, QCA808X_INTR_STATUS);
 	} else {
-		/* QCA8111/QCE1204: MMD 0x1f (MDIO_MMD_VEND2) clause 45 access */
+		/* QCA8111/QCE1204/QEP11XXX: MMD 0x1f (MDIO_MMD_VEND2) clause 45 access */
 		status = __phy_read_mmd(phydev, MDIO_MMD_VEND2, QCA808X_INTR_STATUS);
 	}
 
@@ -1153,6 +1155,17 @@ err:
 	qca808x_ptp_pps_rearm(clock, QCA808X_PIN_WORK_TIMEOUT);
 }
 
+/* QCA8111 and QEP11XXX use the same PHY TLMM PPS pins, accessed by
+ * qca81xx_soc_modify(): GPIO5 is PPS_IN and GPIO10 is PPS_OUT.
+ */
+static bool qca81xx_ptp_pps_gpio_family(struct phy_device *phydev)
+{
+	return phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
+			      QCA8111_PHY_ID, 0x00ffffff) ||
+	       phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
+			      QEP11XXX_PHY_ID, 0x00ffffff);
+}
+
 /* PPS_OUT of several PHYs may be wired together, so a PPS_OUT pin is only
  * muxed to its PPS function while PEROUT is enabled on that port. Otherwise
  * it is a normal GPIO with output disabled, so it never drives the shared line.
@@ -1178,9 +1191,8 @@ static int qca81xx_ptp_ppsout_pin_config(struct phy_device *phydev, bool en)
 		return qce1204_soc_modify(phydev, QCE1204_TO_TLMM_CFG_REG(pin_id),
 					  QCE1204_TLMM_FUNC_MASK | QCE1204_TLMM_GPIO_OE |
 					  QCE1204_TLMM_LED_MODE, 0);
-	} else if (phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
-				  QCA8111_PHY_ID, 0x00ffffff)) {
-		/* QCA8111: TLMM GPIO10 = PPS_OUT (alt function = BIT(2)) */
+	} else if (qca81xx_ptp_pps_gpio_family(phydev)) {
+		/* QCA8111/QEP11XXX: TLMM GPIO10 = PPS_OUT (alt function = BIT(2)) */
 		pin_id = GPIO10_PPS_OUT;
 
 		if (en)
@@ -1254,8 +1266,7 @@ static int qca81xx_ptp_ppsin_pin_config(struct phy_device *phydev, bool en)
 		}
 
 		return ret;
-	} else if (phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
-				  QCA8111_PHY_ID, 0x00ffffff)) {
+	} else if (qca81xx_ptp_pps_gpio_family(phydev)) {
 		pin_id = GPIO5_PPS_IN;
 
 		if (en)
@@ -1313,8 +1324,7 @@ static int qca81xx_ptp_pps_pin_init(struct phy_device *phydev)
 			return ret;
 
 		return qca81xx_ptp_ppsout_pin_config(phydev, false);
-	} else if (phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
-				  QCA8111_PHY_ID, 0x00ffffff)) {
+	} else if (qca81xx_ptp_pps_gpio_family(phydev)) {
 		int ret;
 
 		ret = qca81xx_soc_modify(phydev, TO_TLMM_CFG_REG(GPIO5_PPS_IN),
@@ -1328,8 +1338,8 @@ static int qca81xx_ptp_pps_pin_init(struct phy_device *phydev)
 	return 0;
 }
 
-/* QCA8111, QCE1204 and IPQ52XX ("internal_phc") gate their RTC input clock
- * behind qca81xx_ptp_clock_set(); QCA8081/QCA8084 don't need it.
+/* QCA8111, QCE1204, QEP11XXX and IPQ52XX ("internal_phc") gate their RTC
+ * input clock behind qca81xx_ptp_clock_set(); QCA8081/QCA8084 don't need it.
  */
 static bool qca81xx_ptp_clock_gated_family(struct phy_device *phydev)
 {
@@ -1338,7 +1348,9 @@ static bool qca81xx_ptp_clock_gated_family(struct phy_device *phydev)
 	       phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
 			      IPQ52XX_PHY_ID, 0x00ffffff) ||
 	       phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
-			      QCE1204_PHY_ID, 0x00ffffff);
+			      QCE1204_PHY_ID, 0x00ffffff) ||
+	       phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
+			      QEP11XXX_PHY_ID, 0x00ffffff);
 }
 
 static int qca81xx_ptp_clock_set(struct phy_device *phydev, bool enable)
@@ -1464,10 +1476,10 @@ static int qca808x_ptp_ppsin_request(struct qca808x_ptp_info *clock, bool on)
  * is still a GPIO. Wait for a fresh edge, then for the high phase to pass, so
  * the pin is muxed while the PPS is low.
  *
- * Only QCA8111 and QCE1204 mux the pin here. On IPQ52XX the PPS is always on
- * the pin, so there is no glitch to avoid, and waiting would only hold off a
- * PPS user (e.g. ts2phc) while sinks it enabled already latch real edges,
- * which it then reads late and pairs with the wrong second.
+ * Only QCA8111, QEP11XXX and QCE1204 mux the pin here. On IPQ52XX the PPS is
+ * always on the pin, so there is no glitch to avoid, and waiting would only
+ * hold off a PPS user (e.g. ts2phc) while sinks it enabled already latch real
+ * edges, which it then reads late and pairs with the wrong second.
  *
  * Called with tsreg_lock held, the wait is bounded to about 1.7 seconds. The
  * status register is read-to-clear, so a PPS_IN edge read here is reported.
@@ -1479,8 +1491,7 @@ static int qca808x_ptp_wait_pps_edge(struct qca808x_ptp_info *clock)
 	bool stale = true;
 	int reg;
 
-	if (!phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
-			    QCA8111_PHY_ID, 0x00ffffff) &&
+	if (!qca81xx_ptp_pps_gpio_family(phydev) &&
 	    !phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
 			    QCE1204_PHY_ID, 0x00ffffff))
 		return 0;
@@ -1628,8 +1639,8 @@ static int qca808x_pps_gpio_emit(struct phy_device *phydev, char *buf, int len,
  *   pps=on|off            PPS events to the PPS subsystem (PTP_CLK_REQ_PPS)
  *   pps_in_gpio=...       PHY TLMM PPS_IN pin mux, see qca808x_pps_gpio_emit()
  *   pps_out_gpio=...      PHY TLMM PPS_OUT pin mux
- * The pins are only muxed by qca81xx_ptp_ppsin/ppsout_pin_config() on QCE1204
- * and QCA8111, the PPS pins of other PHYs are reported as "none".
+ * The pins are only muxed by qca81xx_ptp_ppsin/ppsout_pin_config() on QCE1204,
+ * QCA8111 and QEP11XXX, the PPS pins of other PHYs are reported as "none".
  */
 static ssize_t pps_state_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
@@ -1655,8 +1666,7 @@ static ssize_t pps_state_show(struct device *dev, struct device_attribute *attr,
 			   QCE1204_PHY_ID, 0x00ffffff)) {
 		pin_in = QCE1204_GPIO_PPS_IN;
 		pin_out = QCE1204_GPIO_P0_PPS_OUT + (phydev->mdio.addr & 0x3);
-	} else if (phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
-				  QCA8111_PHY_ID, 0x00ffffff)) {
+	} else if (qca81xx_ptp_pps_gpio_family(phydev)) {
 		pin_in = GPIO5_PPS_IN;
 		pin_out = GPIO10_PPS_OUT;
 	}
@@ -1755,8 +1765,12 @@ static void qca808x_ptp_change_notify(struct mii_timestamper *mii_ts, struct phy
 	if (phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD], QCA8111_PHY_ID, 0x00ffffff))
 		qca81xx_link_state(phydev);
 
-	if (phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD], QCE1204_PHY_ID, 0x00ffffff) ||
-	    phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD], IPQ52XX_PHY_ID, 0x00ffffff))
+	if (phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
+			   QCE1204_PHY_ID, 0x00ffffff) ||
+	    phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
+			   IPQ52XX_PHY_ID, 0x00ffffff) ||
+	    phy_id_compare(phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD],
+			   QEP11XXX_PHY_ID, 0x00ffffff))
 		qce1204_link_state(phydev);
 
 	switch (phydev->speed) {
