@@ -294,6 +294,8 @@ void nss_phy_common_an_fail_counter_reset(struct nss_phy_device *nss_phydev);
 int nss_phy_common_mse_get(struct nss_phy_device *nss_phydev,
 	struct nss_phy_mse *mse);
 s32 nss_phy_mse_to_snr_centi_db(u32 num, u32 den);
+bool nss_phy_common_mse_eee_blocked(struct nss_phy_device *nss_phydev,
+	u32 speed, u32 eee_adv);
 
 /* Master/slave control — MII reg 9 (1000BASE-T Control), used by NAPA (QCA808X).
  * C45 PHYs (Laguna, Huntington, Hermosa) use MMD7 reg 0x20 instead; see
