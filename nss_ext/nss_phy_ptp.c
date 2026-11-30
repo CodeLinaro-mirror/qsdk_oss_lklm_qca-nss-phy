@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2018, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022-2024, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * SPDX-License-Identifier: ISC
  *
  * Permission to use, copy, modify, and/or distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
@@ -610,39 +611,66 @@ nss_phy_ptp_ts_get(struct nss_phy_device *nss_phydev, ptp_ts_type_t ts_type,
 	return -EINVAL;
 }
 
+/*
+ * nss_phy_ptp_ts_scan()
+ *	Read a timestamp from the [base, max] group range.
+ *
+ * In polling mode (pkt_info->msg_type == FAL_PTP_MSG_INVALID),
+ * pkt_info->sequence_id selects a single group by offset from base (this is
+ * how callers such as the ssdk_sh "ptp timestamp show" command enumerate
+ * every latched group, one call per offset). Otherwise, pkt_info identifies
+ * a specific packet to match, so every group in the range is scanned for it.
+ */
+static int
+nss_phy_ptp_ts_scan(struct nss_phy_device *nss_phydev,
+		ptp_ts_type_t base, ptp_ts_type_t max,
+		fal_ptp_pkt_info_t *pkt_info, fal_ptp_time_t *time)
+{
+	ptp_ts_type_t seq, seq_end;
+	int ret = -EINVAL;
+
+	if (pkt_info->msg_type == FAL_PTP_MSG_INVALID) {
+		if (pkt_info->sequence_id > (u32)(max - base))
+			return -EINVAL;
+
+		seq = base + pkt_info->sequence_id;
+		seq_end = seq;
+	} else {
+		seq = base;
+		seq_end = max;
+	}
+
+	for (; seq <= seq_end; seq++) {
+		ret = nss_phy_ptp_ts_get(nss_phydev, seq, pkt_info, time);
+		if (ret == 0)
+			return ret;
+	}
+
+	return ret;
+}
+
 static int
 nss_phy_ptp_timestamp_get(struct nss_phy_device *nss_phydev,
 		fal_ptp_direction_t direction,
 		fal_ptp_pkt_info_t *pkt_info, fal_ptp_time_t *time)
 {
-	int ret = -EINVAL;
-	ptp_ts_type_t seq = PTP_TS_RX0, seq_max = PTP_TS_TX0;
+	if (direction == FAL_RX_DIRECTION)
+		return nss_phy_ptp_ts_scan(nss_phydev, PTP_TS_RX0, PTP_TS_RX3,
+				pkt_info, time);
 
-	if (direction == FAL_RX_DIRECTION) {
-		/* polling all timestamps */
-		if (pkt_info->msg_type == FAL_PTP_MSG_INVALID) {
-			seq = pkt_info->sequence_id;
-			seq_max = seq + 1;
-		}
+	/*
+	 * QEP11XXX latches up to 4 TX PTP timestamps in hardware (the
+	 * current capture plus 3 "previous" captures) so back-to-back PTP
+	 * event message transmissions don't overwrite/drop a timestamp
+	 * before software drains it. All other chips only have a single TX
+	 * capture slot.
+	 */
+	if (nss_phydev_id_compare(nss_phydev->phydev, QEP11XXX_PHY, QCA_PHY_EXACT_MASK))
+		return nss_phy_ptp_ts_scan(nss_phydev, PTP_TS_TX0, PTP_TS_TX3,
+				pkt_info, time);
 
-		while (seq < seq_max) {
-			ret = nss_phy_ptp_ts_get(nss_phydev,
-					seq, pkt_info, time);
-			if (ret == 0)
-				return ret;
-			seq++;
-		}
-	} else {
-		/* sequence_id can only be 0 for polling requirement */
-		if (pkt_info->msg_type == FAL_PTP_MSG_INVALID && pkt_info->sequence_id != 0) {
-			return -EINVAL;
-		}
-
-		ret = nss_phy_ptp_ts_get(nss_phydev,
-				PTP_TS_TX0, pkt_info, time);
-	}
-
-	return ret;
+	return nss_phy_ptp_ts_scan(nss_phydev, PTP_TS_TX0, PTP_TS_TX0,
+			pkt_info, time);
 }
 
 static int

@@ -1,6 +1,7 @@
 /*
  * Copyright (c) 2018, The Linux Foundation. All rights reserved.
- * Copyright (c) 2022, 2024, Qualcomm Innovation Center, Inc. All rights reserved.
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * SPDX-License-Identifier: ISC
  *
  * Permission to use, copy, modify, and/or distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
@@ -462,6 +463,37 @@ union ptp_tx_ts0_reg_u {
 	u16 val;
 	struct ptp_tx_ts0_reg bf;
 };
+
+/*
+ * QEP11XXX-only: additional TX timestamp capture groups (PRE/PRE2/PRE3).
+ * QEP11XXX latches up to 4 TX PTP timestamps in hardware (the current
+ * capture at PTP_TX_SEQID_REG/PTP_TX_PORTID0_REG/PTP_TX_TS0_REG above, plus
+ * 3 "previous" captures below) so back-to-back PTP event message
+ * transmissions don't overwrite/drop a timestamp before software drains it.
+ * Field layout (seqid/portid0/ts0-7words) is identical to the registers
+ * above; only the base address differs.
+ */
+
+/*[register] PTP_TX_SEQID_PRE_REG*/
+#define PTP_TX_SEQID_PRE_REG_ADDRESS 0x8430
+/*[register] PTP_TX_PORTID0_PRE_REG*/
+#define PTP_TX_PORTID0_PRE_REG_ADDRESS 0x8431
+/*[register] PTP_TX_TS0_PRE_REG*/
+#define PTP_TX_TS0_PRE_REG_ADDRESS 0x8436
+
+/*[register] PTP_TX_SEQID_PRE2_REG*/
+#define PTP_TX_SEQID_PRE2_REG_ADDRESS 0x8441
+/*[register] PTP_TX_PORTID0_PRE2_REG*/
+#define PTP_TX_PORTID0_PRE2_REG_ADDRESS 0x8442
+/*[register] PTP_TX_TS0_PRE2_REG*/
+#define PTP_TX_TS0_PRE2_REG_ADDRESS 0x8447
+
+/*[register] PTP_TX_SEQID_PRE3_REG*/
+#define PTP_TX_SEQID_PRE3_REG_ADDRESS 0x8452
+/*[register] PTP_TX_PORTID0_PRE3_REG*/
+#define PTP_TX_PORTID0_PRE3_REG_ADDRESS 0x8453
+/*[register] PTP_TX_TS0_PRE3_REG*/
+#define PTP_TX_TS0_PRE3_REG_ADDRESS 0x8458
 
 /*[register] PTP_ORIG_CORR0_REG*/
 #define PTP_ORIG_CORR0_REG
