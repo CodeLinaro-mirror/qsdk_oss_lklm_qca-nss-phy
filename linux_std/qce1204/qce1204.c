@@ -2360,6 +2360,9 @@ int qce1204_phy_probe(struct phy_device *phydev)
 
 	if (phy_package_probe_once(phydev)) {
 		mutex_init(&shared_priv->pcs_lock);
+#if IS_ENABLED(CONFIG_HWMON)
+		mutex_init(&shared_priv->temp_lock);
+#endif
 		shared_priv->num_active_ports = qce1204_count_package_ports(phydev);
 
 		/* Initialize shared clocks only once for the package */
@@ -2450,6 +2453,10 @@ void qce1204_phy_remove(struct phy_device *phydev)
 	shared_priv->port_active &= ~BIT(port_idx);
 	shared_priv->port_hibernation[port_idx] = false;
 	mutex_unlock(&shared_priv->pcs_lock);
+
+#if IS_ENABLED(CONFIG_HWMON)
+	qce1204_hwmon_remove(phydev);
+#endif
 }
 
 static int qce1204_phy_ability_fix_up(struct phy_device *phydev)
