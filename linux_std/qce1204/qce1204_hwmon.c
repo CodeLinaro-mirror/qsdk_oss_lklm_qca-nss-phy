@@ -33,6 +33,18 @@
 #define QCE1204_TSENS_CTRL					0x920004
 #define QCE1204_TSENS_GLOBAL_EN					BIT(0)
 #define QCE1204_TSENSORS_EN					GENMASK(7, 3)
+/* Sensor slot 0 is the central sensor shared by the package, 1-4 the remote
+ * sensor of PHY channel 1-4.  Slot n owns QCE1204_TSENSORS_EN bit
+ * QCE1204_TSENS_SLOT_SHIFT + n.
+ */
+#define QCE1204_TSENS_SLOT_SHIFT				3
+#define QCE1204_TSENS_SLOT_CENTRAL				0
+#define QCE1204_TSENS_SLOT_NUM					5
+/* hwmon channel of the central sensor, i.e. temp1.  A separate numbering from
+ * the hardware slots above: channel 1 is this port's own remote sensor,
+ * whatever slot that is.
+ */
+#define QCE1204_HWMON_CH_CENTRAL				0
 #define QCE1204_TSENS_0_STATUS					0x9300A0
 #define QCE1204_LAST_TEMP_MASK					GENMASK(11, 0)
 #define QCE1204_CZERO_DEFAULT					0x161
@@ -47,8 +59,118 @@ static umode_t qce1204_hwmon_is_visible(const void *data,
 	if (attr == hwmon_temp_input)
 		return 0444;
 
-	if (attr == hwmon_temp_max || attr == hwmon_temp_crit)
+	if (attr == hwmon_temp_max || attr == hwmon_temp_crit ||
+	    attr == hwmon_temp_enable)
 		return 0644;
+
+	return 0;
+}
+
+/*
+ * The sensor enable bits are consecutive from QCE1204_TSENS_SLOT_SHIFT, which
+ * is what lets a slot bitmap be shifted into place wholesale.
+ */
+static_assert((GENMASK(QCE1204_TSENS_SLOT_NUM - 1, 0) << QCE1204_TSENS_SLOT_SHIFT)
+	      == QCE1204_TSENSORS_EN,
+	      "TSENSORS_EN must stay QCE1204_TSENS_SLOT_NUM consecutive bits from SLOT_SHIFT");
+
+/*
+ * qce1204_hwmon_tsens_apply() - program the package TSENS_CTRL from the
+ * enabled-slot bookkeeping in @shared_priv.
+ *
+ * The central sensor's bit stays set as long as any port still wants it, while
+ * each remote sensor's bit follows its owning PHY alone.  TSENS_GLOBAL_EN
+ * follows the sensor bits.
+ *
+ * Caller must hold temp_lock.
+ */
+static void qce1204_hwmon_tsens_apply(struct phy_device *phydev,
+	struct qce1204_shared_priv *shared_priv)
+{
+	u32 sensors_en;
+	u8 slots;
+
+	slots = shared_priv->temp_slot_mask;
+	if (shared_priv->temp_central_ports)
+		slots |= BIT(QCE1204_TSENS_SLOT_CENTRAL);
+
+	sensors_en = (u32)slots << QCE1204_TSENS_SLOT_SHIFT;
+
+	qce1204_soc_modify(phydev, QCE1204_TSENS_CTRL,
+			   QCE1204_TSENS_GLOBAL_EN | QCE1204_TSENSORS_EN,
+			   sensors_en ? (QCE1204_TSENS_GLOBAL_EN | sensors_en) : 0);
+	if (sensors_en)
+		/* Let a newly enabled sensor finish a conversion before a read */
+		usleep_range(1000, 2000);
+}
+
+/*
+ * qce1204_hwmon_monitor_set() - flip one channel's monitoring on this port and
+ * refresh the package TSENS state accordingly.
+ */
+static int qce1204_hwmon_monitor_set(struct phy_device *phydev, int sensor_id,
+	bool enable)
+{
+	struct phy_package_shared *shared = phydev->shared;
+	struct qce1204_priv *priv = phydev->priv;
+	struct qce1204_shared_priv *shared_priv;
+	u8 port_idx;
+	u32 slot;
+
+	if (!shared)
+		return -EINVAL;
+
+	shared_priv = (struct qce1204_shared_priv *)shared->priv;
+	if (!shared_priv)
+		return -EINVAL;
+
+	port_idx = phydev->mdio.addr - shared->addr;
+	if (port_idx >= QCE1204_PORT_NUM)
+		return -EINVAL;
+
+	slot = qce1204_phy_channel_get(phydev);
+	if (slot < 1 || slot > QCE1204_PORT_NUM)
+		return -EINVAL;
+
+	mutex_lock(&shared_priv->temp_lock);
+	if (priv->temp_removing) {
+		mutex_unlock(&shared_priv->temp_lock);
+		return -ENODEV;
+	}
+
+	if (priv->temp_monitor_en[sensor_id] == enable) {
+		mutex_unlock(&shared_priv->temp_lock);
+		return 0;
+	}
+
+	/*
+	 * qce1204_thermal_check() reads temp_monitor_en without temp_lock, so
+	 * the sensor is switched on in hardware before the flag that lets it
+	 * be polled, and switched off only after that flag is cleared.  A poll
+	 * therefore never reads a sensor that was never started.  A poll already
+	 * past the flag check may still complete against a sensor just stopped;
+	 * that sample is taken as-is, so a disable takes effect from the next
+	 * round rather than the one in flight.
+	 */
+	if (enable) {
+		if (sensor_id == QCE1204_HWMON_CH_CENTRAL)
+			shared_priv->temp_central_ports |= BIT(port_idx);
+		else
+			shared_priv->temp_slot_mask |= BIT(slot);
+
+		qce1204_hwmon_tsens_apply(phydev, shared_priv);
+		priv->temp_monitor_en[sensor_id] = true;
+	} else {
+		priv->temp_monitor_en[sensor_id] = false;
+
+		if (sensor_id == QCE1204_HWMON_CH_CENTRAL)
+			shared_priv->temp_central_ports &= ~BIT(port_idx);
+		else
+			shared_priv->temp_slot_mask &= ~BIT(slot);
+
+		qce1204_hwmon_tsens_apply(phydev, shared_priv);
+	}
+	mutex_unlock(&shared_priv->temp_lock);
 
 	return 0;
 }
@@ -106,6 +228,8 @@ static int qce1204_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 
 	switch (attr) {
 	case hwmon_temp_input:
+		if (!priv->temp_monitor_en[sensor_id])
+			return -ENODATA;
 		*value = qce1204_hwmon_temp_read(phydev, sensor_id);
 		break;
 	case hwmon_temp_max:
@@ -113,6 +237,9 @@ static int qce1204_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		break;
 	case hwmon_temp_crit:
 		*value = priv->temp_crit_mdeg[sensor_id];
+		break;
+	case hwmon_temp_enable:
+		*value = priv->temp_monitor_en[sensor_id];
 		break;
 	default:
 		return -EOPNOTSUPP;
@@ -153,6 +280,10 @@ static int qce1204_hwmon_write(struct device *dev, enum hwmon_sensor_types type,
 			return -EINVAL;
 		priv->temp_crit_mdeg[sensor_id] = value;
 		break;
+	case hwmon_temp_enable:
+		if (value != 0 && value != 1)
+			return -EINVAL;
+		return qce1204_hwmon_monitor_set(phydev, sensor_id, value);
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -177,8 +308,8 @@ static const struct hwmon_channel_info qce1204_hwmon_chip = {
 };
 
 static u32 qce1204_hwmon_temp_config[] = {
-	HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT,
-	HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT,
+	HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT | HWMON_T_ENABLE,
+	HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT | HWMON_T_ENABLE,
 	0,
 };
 
@@ -348,10 +479,9 @@ int qce1204_hwmon_hw_init_once(struct phy_device *phydev)
 			   QCE1204_CZERO_MASK | QCE1204_SLOPE_MASK,
 			   czero | (slope << 10));
 
-	qce1204_soc_modify(phydev, QCE1204_TSENS_CTRL,
-			   QCE1204_TSENS_GLOBAL_EN | QCE1204_TSENSORS_EN,
-			   QCE1204_TSENS_GLOBAL_EN | QCE1204_TSENSORS_EN);
-	usleep_range(1000, 2000);
+	mutex_lock(&priv->temp_lock);
+	qce1204_hwmon_tsens_apply(phydev, priv);
+	mutex_unlock(&priv->temp_lock);
 
 	return 0;
 }
@@ -390,6 +520,16 @@ int qce1204_hwmon_hw_init(struct phy_device *phydev)
 			   QCE1204_CZERO_MASK | QCE1204_SLOPE_MASK,
 			   czero | (slope << 10));
 
+	/*
+	 * Re-sync TSENS_CTRL with the bookkeeping on every port's config_init,
+	 * not just the package-wide one: a port that joins the package after
+	 * qce1204_hwmon_hw_init_once() has already run would otherwise have
+	 * its slot recorded as enabled while its enable bit stays clear.
+	 */
+	mutex_lock(&priv->temp_lock);
+	qce1204_hwmon_tsens_apply(phydev, priv);
+	mutex_unlock(&priv->temp_lock);
+
 	return 0;
 }
 
@@ -415,10 +555,24 @@ static void qce1204_sanitize_hwmon_name(char *name)
 
 int qce1204_hwmon_probe(struct phy_device *phydev)
 {
+	struct phy_package_shared *shared = phydev->shared;
 	struct qce1204_priv *priv = phydev->priv;
 	struct device *dev = &phydev->mdio.dev;
+	struct qce1204_shared_priv *shared_priv;
 	char *hwmon_name;
+	u8 port_idx;
 	int i;
+
+	if (!shared)
+		return -EINVAL;
+
+	shared_priv = (struct qce1204_shared_priv *)shared->priv;
+	if (!shared_priv)
+		return -EINVAL;
+
+	port_idx = phydev->mdio.addr - shared->addr;
+	if (port_idx >= QCE1204_PORT_NUM)
+		return -EINVAL;
 
 	hwmon_name = devm_kstrdup(dev, dev_name(dev), GFP_KERNEL);
 	if (!hwmon_name)
@@ -435,12 +589,64 @@ int qce1204_hwmon_probe(struct phy_device *phydev)
 	}
 	priv->temp_shutdown_latched = false;
 
+	/*
+	 * Every channel starts enabled, matching the TSENS state that
+	 * qce1204_hwmon_hw_init_once() programs at config_init time.
+	 */
+	mutex_lock(&shared_priv->temp_lock);
+	for (i = 0; i < QCE1204_SENSORS_NUM; i++)
+		priv->temp_monitor_en[i] = true;
+	shared_priv->temp_central_ports |= BIT(port_idx);
+	shared_priv->temp_slot_mask |= BIT(qce1204_phy_channel_get(phydev));
+	mutex_unlock(&shared_priv->temp_lock);
+
 	priv->hwmon_dev = devm_hwmon_device_register_with_info(dev, hwmon_name,
 							       phydev, &qce1204_hwmon_chip_info, NULL);
 	if (IS_ERR(priv->hwmon_dev))
 		return PTR_ERR(priv->hwmon_dev);
 
 	return 0;
+}
+
+/*
+ * qce1204_hwmon_remove() - drop this port from the package TSENS bookkeeping.
+ *
+ * The central sensor keeps converting for whichever ports are left, while this
+ * port's own remote sensor is switched off with it.
+ */
+void qce1204_hwmon_remove(struct phy_device *phydev)
+{
+	struct phy_package_shared *shared = phydev->shared;
+	struct qce1204_priv *priv = phydev->priv;
+	struct qce1204_shared_priv *shared_priv;
+	u8 port_idx;
+	u32 slot;
+	int i;
+
+	if (!shared)
+		return;
+
+	shared_priv = (struct qce1204_shared_priv *)shared->priv;
+	if (!shared_priv)
+		return;
+
+	port_idx = phydev->mdio.addr - shared->addr;
+	if (port_idx >= QCE1204_PORT_NUM)
+		return;
+
+	slot = qce1204_phy_channel_get(phydev);
+	if (slot < 1 || slot > QCE1204_PORT_NUM)
+		return;
+
+	mutex_lock(&shared_priv->temp_lock);
+	priv->temp_removing = true;
+	/* Keep tempX_input returning -ENODATA for the sensors just dropped */
+	for (i = 0; i < QCE1204_SENSORS_NUM; i++)
+		priv->temp_monitor_en[i] = false;
+	shared_priv->temp_central_ports &= ~BIT(port_idx);
+	shared_priv->temp_slot_mask &= ~BIT(slot);
+	qce1204_hwmon_tsens_apply(phydev, shared_priv);
+	mutex_unlock(&shared_priv->temp_lock);
 }
 
 /*
@@ -488,18 +694,29 @@ static void qce1204_thermal_power_up_locked(struct phy_device *phydev)
  * qce1204_thermal_check() - best-effort SW over-temperature poll, called
  * from the tail of qce1204_phy_read_status(). Never fails/propagates an
  * error to its caller.
+ *
+ * Channels whose tempX_enable is clear are skipped, and the check is abandoned
+ * altogether once none is left.  Both the shutdown and the recovery verdict
+ * therefore rest only on the channels that were enabled when this round
+ * sampled them.
  */
 void qce1204_thermal_check(struct phy_device *phydev)
 {
 	struct qce1204_priv *priv = phydev->priv;
 	bool any_crit = false, all_recovered = true;
+	unsigned int sampled = 0;
 	int i;
 
 	if (!priv)
 		return;
 
 	for (i = 0; i < QCE1204_SENSORS_NUM; i++) {
-		long temp = qce1204_hwmon_temp_read(phydev, i);
+		long temp;
+
+		if (!priv->temp_monitor_en[i])
+			continue;
+		sampled++;
+		temp = qce1204_hwmon_temp_read(phydev, i);
 
 		if (temp >= priv->temp_crit_mdeg[i]) {
 			dev_err_ratelimited(&phydev->mdio.dev,
@@ -520,6 +737,20 @@ void qce1204_thermal_check(struct phy_device *phydev)
 		 */
 		if (temp > (priv->temp_crit_mdeg[i] - QCE1204_THERMAL_HYSTERESIS_MDEG))
 			all_recovered = false;
+	}
+
+	/*
+	 * The verdict rests on the samples actually taken this round, not on
+	 * the enabled set observed before the loop: tempX_enable is written
+	 * without temp_lock held here, so it can be cleared while the loop
+	 * runs.  A round that read no channel at all has nothing to judge by,
+	 * and leaves a latched shutdown in place.
+	 */
+	if (!sampled) {
+		if (priv->temp_shutdown_latched)
+			dev_warn_ratelimited(&phydev->mdio.dev,
+				"thermal: all channels disabled while shutdown is latched; PHY stays powered down\n");
+		return;
 	}
 
 	if (!priv->temp_shutdown_latched && any_crit) {

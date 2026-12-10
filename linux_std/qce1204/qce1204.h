@@ -75,6 +75,21 @@ struct qce1204_priv {
 	long temp_warn_mdeg[QCE1204_SENSORS_NUM];
 	long temp_crit_mdeg[QCE1204_SENSORS_NUM];
 	bool temp_shutdown_latched;
+	/*
+	 * Per-channel monitoring switch, exported as tempX_enable.  Channel 0
+	 * is the central sensor shared by the whole package, channel 1 this
+	 * port's own remote sensor.  When false, tempX_input returns -ENODATA
+	 * and qce1204_thermal_check() skips that channel.  Written under
+	 * qce1204_shared_priv.temp_lock; read from the hwmon path without it,
+	 * where being one poll stale is harmless.
+	 */
+	bool temp_monitor_en[QCE1204_SENSORS_NUM];
+	/*
+	 * Set once this port has dropped its TSENS references, so that a
+	 * tempX_enable write arriving before the hwmon device is unregistered
+	 * cannot record them again.  Guarded by the same temp_lock.
+	 */
+	bool temp_removing;
 #endif
 };
 
@@ -148,6 +163,19 @@ struct qce1204_shared_priv {
 	bool pcs_assert;           /* current PCS ANA soft-reset state (true = asserted) */
 #if IS_ENABLED(CONFIG_HWMON)
 	u64 tem_base_code;
+	/* protects temp_central_ports, temp_slot_mask and the ports' temp_monitor_en */
+	struct mutex temp_lock;
+	/*
+	 * Bitmask of ports that still want the central sensor, bit i = port i.
+	 * All four ports read that one sensor, so its enable bit may only be
+	 * cleared once every port has opted out.
+	 */
+	u8 temp_central_ports;
+	/*
+	 * Enabled remote sensor slots, bit n = slot n (1-4), each owned by the
+	 * PHY on that channel.
+	 */
+	u8 temp_slot_mask;
 #endif
 };
 
@@ -194,6 +222,7 @@ int qce1204_phy_read_status(struct phy_device *phydev);
 int qce1204_hwmon_hw_init_once(struct phy_device *phydev);
 int qce1204_hwmon_hw_init(struct phy_device *phydev);
 int qce1204_hwmon_probe(struct phy_device *phydev);
+void qce1204_hwmon_remove(struct phy_device *phydev);
 void qce1204_thermal_check(struct phy_device *phydev);
 #endif
 

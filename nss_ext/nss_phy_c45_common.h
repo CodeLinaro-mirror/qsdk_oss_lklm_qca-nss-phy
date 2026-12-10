@@ -281,6 +281,8 @@ int nss_phy_c45_common_link_training_completion_get(struct nss_phy_device *nss_p
 
 int nss_phy_c45_common_mse_get(struct nss_phy_device *nss_phydev,
 	struct nss_phy_mse *mse);
+bool nss_phy_c45_common_mse_eee_blocked(struct nss_phy_device *nss_phydev,
+	u32 speed, u32 eee_adv);
 
 /* Master/slave control — MMD7 reg 0x20 (AN 10GBT Control), used by
  * Laguna, Huntington, and Hermosa. NAPA (QCA808X) uses MII reg 9 instead.

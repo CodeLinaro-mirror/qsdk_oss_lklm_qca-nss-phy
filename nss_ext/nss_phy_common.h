@@ -294,6 +294,8 @@ void nss_phy_common_an_fail_counter_reset(struct nss_phy_device *nss_phydev);
 int nss_phy_common_mse_get(struct nss_phy_device *nss_phydev,
 	struct nss_phy_mse *mse);
 s32 nss_phy_mse_to_snr_centi_db(u32 num, u32 den);
+bool nss_phy_common_mse_eee_blocked(struct nss_phy_device *nss_phydev,
+	u32 speed, u32 eee_adv);
 
 /* Master/slave control — MII reg 9 (1000BASE-T Control), used by NAPA (QCA808X).
  * C45 PHYs (Laguna, Huntington, Hermosa) use MMD7 reg 0x20 instead; see
@@ -301,11 +303,15 @@ s32 nss_phy_mse_to_snr_centi_db(u32 num, u32 den);
  */
 #define NSS_PHY_MII_CTRL1000		9
 #define NSS_PHY_MII_STAT1000		0xa
-#define NSS_PHY_MII_MS_MANUAL_EN	BIT(13)
-#define NSS_PHY_MII_MS_MASTER_VAL	BIT(12)
-#define NSS_PHY_MII_MS_CTRL_MASK	GENMASK(13, 12)
-/* MII 0xa bit 13: resolved MS config (1=master, 0=slave) */
-#define NSS_PHY_MII_MS_RESOLVED_MASTER	BIT(13)
+/* MII reg 9 bit 12: MS manual config enable, bit 11: MS config value (1=master)
+ * (IEEE 802.3 Clause 22, table 22-9; same as CTL1000_ENABLE_MASTER /
+ * CTL1000_AS_MASTER).  Note bits 15:13 are the test-mode field - do not touch.
+ */
+#define NSS_PHY_MII_MS_MANUAL_EN	BIT(12)
+#define NSS_PHY_MII_MS_MASTER_VAL	BIT(11)
+#define NSS_PHY_MII_MS_CTRL_MASK	GENMASK(12, 11)
+/* MII 0xa bit 14: resolved MS config (1=master, 0=slave); same as LPA_1000MSRES */
+#define NSS_PHY_MII_MS_RESOLVED_MASTER	BIT(14)
 
 int nss_phy_common_ms_set(struct nss_phy_device *nss_phydev,
 	enum nss_phy_ms_mode mode);
